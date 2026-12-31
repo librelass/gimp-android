@@ -5,7 +5,9 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -194,30 +196,57 @@ bool ProcessLauncher::openFileInRunningInstance(const LaunchConfig &cfg, const s
     std::string binPath = cfg.nativeLibDir + "/libgimp_main.so";
     if (!isExecutableFile(binPath)) return false;
 
-    // GIMP's unique-instance mechanism forwards CLI filenames to the running instance,
-    // or if GIMP isn't running yet, launches it with the file.
     if (!running_.load()) {
         return launch(cfg, filePath);
     }
 
-    std::vector<std::string> envStorage;
-    buildGimpEnvironment(cfg, envStorage);
-    std::vector<char *> envp;
-    for (auto &s : envStorage) envp.push_back(&s[0]);
-    envp.push_back(nullptr);
-
-    std::vector<std::string> argStorage = {binPath, filePath};
-    std::vector<char *> argv;
-    for (auto &s : argStorage) argv.push_back(&s[0]);
-    argv.push_back(nullptr);
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        chdir(cfg.workspaceDir.c_str());
-        execve(binPath.c_str(), argv.data(), envp.data());
-        _exit(127);
+    // Forward the file path to the running GIMP instance via our Android Unix socket
+    // ($XDG_RUNTIME_DIR/gimp-open.sock, handled in app/gui/gui-unique.c).
+    std::string sockPath = cfg.runtimeDir + "/gimp-open.sock";
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        LOGE("openFileInRunningInstance: socket() failed: %s", strerror(errno));
+        return false;
     }
-    return pid > 0;
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sockPath.size() >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
+    memcpy(addr.sun_path, sockPath.c_str(), sockPath.size() + 1);
+
+    bool connected = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+            connected = true;
+            break;
+        }
+        if (errno != ENOENT && errno != ECONNREFUSED) {
+            break;
+        }
+        usleep(100000);
+    }
+    if (!connected) {
+        LOGW("openFileInRunningInstance: connect(%s) failed: %s", sockPath.c_str(), strerror(errno));
+        close(fd);
+        return false;
+    }
+
+    std::string payload = filePath + "\n";
+    size_t sent = 0;
+    while (sent < payload.size()) {
+        ssize_t n = write(fd, payload.data() + sent, payload.size() - sent);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    close(fd);
+    LOGI("Forwarded file to running GIMP instance: %s", filePath.c_str());
+    return sent == payload.size();
 }
 
 void ProcessLauncher::stop() {

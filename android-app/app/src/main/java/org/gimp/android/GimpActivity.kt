@@ -24,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -48,6 +49,8 @@ class GimpActivity : AppCompatActivity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var compositorInitialized = false
     private var pendingOpenPath: String? = null
+    private var pendingExportFile: File? = null
+    private var lastSyncedClipboard: String? = null
     private var launchStartedAtMs = 0L
 
     private val statusPoller = object : Runnable {
@@ -79,6 +82,15 @@ class GimpActivity : AppCompatActivity() {
 
             if (hasFrame) {
                 statusContainer.visibility = View.GONE
+                val outgoingClip = GimpNativeBridge.nativePopOutgoingClipboardText()
+                if (!outgoingClip.isNullOrEmpty() && outgoingClip != lastSyncedClipboard) {
+                    lastSyncedClipboard = outgoingClip
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("GIMP", outgoingClip))
+                    } catch (_: Exception) {
+                    }
+                }
                 // Keep watching lightly so File -> Quit cleanly closes the Android activity
                 uiHandler.postDelayed(this, 500L)
                 return
@@ -102,11 +114,18 @@ class GimpActivity : AppCompatActivity() {
         if (uri != null) {
             ioExecutor.execute {
                 val imported = GimpSafBridge.importUriToWorkspace(this, uri, workspaceDir)
-                runOnUiThread {
-                    if (imported != null) {
-                        Toast.makeText(this, "Opening ${imported.name}", Toast.LENGTH_SHORT).show()
-                        GimpNativeBridge.nativeOpenFileInClient(imported.absolutePath)
-                    } else {
+                if (imported != null) {
+                    val openedDirectly = GimpNativeBridge.nativeOpenFileInClient(imported.absolutePath)
+                    runOnUiThread {
+                        val msg = if (openedDirectly) {
+                            "Opening ${imported.name} in GIMP"
+                        } else {
+                            "Imported ${imported.name} to workspace/ (use File -> Open)"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    runOnUiThread {
                         Toast.makeText(this, "Could not import selected file", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -117,23 +136,54 @@ class GimpActivity : AppCompatActivity() {
     private val exportDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
+        val sourceFile = pendingExportFile
+        pendingExportFile = null
         if (uri != null) {
             ioExecutor.execute {
-                val latest = GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
-                val ok = latest != null && GimpSafBridge.exportFileToUri(this, latest, uri)
+                val target = sourceFile ?: GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
+                val ok = target != null && GimpSafBridge.exportFileToUri(this, target, uri)
                 runOnUiThread {
-                    if (ok) {
-                        Toast.makeText(this, "Exported ${latest.name}", Toast.LENGTH_SHORT).show()
+                    if (ok && target != null) {
+                        Toast.makeText(this, "Exported ${target.name}", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(
                             this,
-                            "Save/Export your image inside GIMP to workspace/ first",
+                            "Save or export your image inside GIMP to workspace/ first",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
             }
         }
+    }
+
+    private fun showExportFilePicker() {
+        val files = GimpSafBridge.listWorkspaceFiles(workspaceDir)
+        if (files.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Save or export your image inside GIMP to workspace/ first",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (files.size == 1) {
+            pendingExportFile = files[0]
+            exportDocumentLauncher.launch(files[0].name)
+            return
+        }
+        val labels = files.map { file ->
+            "${file.name} (${GimpSafBridge.formatFileSize(file.length())})"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Export file from workspace")
+            .setItems(labels) { _, which ->
+                val chosen = files[which]
+                pendingExportFile = chosen
+                exportDocumentLauncher.launch(chosen.name)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,10 +209,7 @@ class GimpActivity : AppCompatActivity() {
         val quickBar = GimpToolbarOverlay(
             context = this,
             onOpenFile = { openDocumentLauncher.launch(arrayOf("image/*", "application/octet-stream", "*/*")) },
-            onExportFile = {
-                val latest = GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
-                exportDocumentLauncher.launch(latest?.name ?: "artwork.png")
-            },
+            onExportFile = { showExportFilePicker() },
             onToggleKeyboard = { toggleSoftKeyboard() },
             onToggleStylusOnly = { enabled ->
                 surfaceView.stylusOnlyMode = enabled
@@ -357,7 +404,8 @@ class GimpActivity : AppCompatActivity() {
                 val clip = cm.primaryClip
                 if (clip != null && clip.itemCount > 0) {
                     val txt = clip.getItemAt(0).coerceToText(this)?.toString()
-                    if (!txt.isNullOrEmpty()) {
+                    if (!txt.isNullOrEmpty() && txt != lastSyncedClipboard) {
+                        lastSyncedClipboard = txt
                         GimpNativeBridge.nativeSetClipboardText(txt)
                     }
                 }

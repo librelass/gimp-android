@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,6 +56,12 @@ struct InputEvent {
     std::string text;
 };
 
+struct ClipboardOutbox {
+    std::mutex mutex;
+    std::string text;
+    bool hasNew = false;
+};
+
 class WaylandCompositor {
 public:
     WaylandCompositor();
@@ -72,10 +79,12 @@ public:
     bool hasClientExited() const { return launcher_.hasExited(); }
     int lastClientExitCode() const { return launcher_.lastExitCode(); }
     bool hasWaylandFrame() const { return hasWaylandFrame_.load(); }
-    void openFileInClient(const std::string &filePath);
+    bool openFileInClient(const std::string &filePath);
     void requestSaveAndPause();
 
     void enqueueInput(InputEvent ev);
+    bool popOutgoingClipboardText(std::string &outText);
+    std::shared_ptr<ClipboardOutbox> clipboardOutbox() const { return clipboardOutbox_; }
     std::string getStatusSummary() const;
     std::string getDiagnosticLogs() const;
     const LaunchConfig &config() const { return config_; }
@@ -130,6 +139,8 @@ private:
 
     std::thread renderThread_;
     std::thread waylandThread_;
+
+    std::shared_ptr<ClipboardOutbox> clipboardOutbox_ = std::make_shared<ClipboardOutbox>();
 
     WaylandState *wl_ = nullptr;
 };

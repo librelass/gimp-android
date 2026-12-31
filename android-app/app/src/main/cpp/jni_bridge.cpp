@@ -92,9 +92,10 @@ Java_org_gimp_android_GimpNativeBridge_nativeRequestClientSaveAndPause(JNIEnv *,
     if (gCompositor) gCompositor->requestSaveAndPause();
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_org_gimp_android_GimpNativeBridge_nativeOpenFileInClient(JNIEnv *env, jobject, jstring filePath) {
-    if (gCompositor) gCompositor->openFileInClient(toStdString(env, filePath));
+    if (!gCompositor) return JNI_FALSE;
+    return gCompositor->openFileInClient(toStdString(env, filePath)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -249,6 +250,14 @@ Java_org_gimp_android_GimpNativeBridge_nativeSetClipboardText(JNIEnv *env, jobje
     InputEvent ev{InputEvent::Type::ClipboardText};
     ev.text = toStdString(env, text);
     gCompositor->enqueueInput(std::move(ev));
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_gimp_android_GimpNativeBridge_nativePopOutgoingClipboardText(JNIEnv *env, jobject) {
+    if (!gCompositor) return nullptr;
+    std::string text;
+    if (!gCompositor->popOutgoingClipboardText(text)) return nullptr;
+    return env->NewStringUTF(text.c_str());
 }
 
 JNIEXPORT jstring JNICALL

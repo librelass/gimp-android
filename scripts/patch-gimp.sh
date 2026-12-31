@@ -295,5 +295,223 @@ patch_once(
               gimp_module_db_load_module (db, child);"""
 )
 
+# 18. app/gui/gui-unique.c: Android Unix domain socket listener ($XDG_RUNTIME_DIR/gimp-open.sock)
+#     so Android SAF Open and VIEW/EDIT intents open directly inside the running GIMP window.
+patch_once(
+    "app/gui/gui-unique.c",
+    "ANDROID_PATCH_UNIQUE_SOCKET",
+    """#ifdef GDK_WINDOWING_QUARTZ
+#import <AppKit/AppKit.h>
+#endif""",
+    """#ifdef GDK_WINDOWING_QUARTZ
+#import <AppKit/AppKit.h>
+#endif
+
+#ifdef __ANDROID__
+#include <errno.h>
+#include <fcntl.h>
+#include <glib-unix.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif"""
+)
+patch_once(
+    "app/gui/gui-unique.c",
+    "gui_unique_android_init (Gimp *gimp);",
+    """static Gimp                   *unique_gimp                            = NULL;
+static GimpAppleEventHandler  *event_handler                          = NULL;
+static void                  (^themeChangeHandler) (NSNotification *) = NULL;
+
+#else""",
+    """static Gimp                   *unique_gimp                            = NULL;
+static GimpAppleEventHandler  *event_handler                          = NULL;
+static void                  (^themeChangeHandler) (NSNotification *) = NULL;
+
+#elif defined (__ANDROID__)
+
+/* ANDROID_PATCH_UNIQUE_SOCKET */
+static void  gui_unique_android_init (Gimp *gimp);
+static void  gui_unique_android_exit (void);
+
+static Gimp  *unique_gimp       = NULL;
+static gint   android_sock_fd   = -1;
+static guint  android_watch_id  = 0;
+static gchar *android_sock_path = NULL;
+
+#else"""
+)
+patch_once(
+    "app/gui/gui-unique.c",
+    "gui_unique_android_init (gimp);",
+    """#elif defined (GDK_WINDOWING_QUARTZ)
+  gui_unique_quartz_init (gimp);
+#else
+  gui_dbus_service_init (gimp);""",
+    """#elif defined (GDK_WINDOWING_QUARTZ)
+  gui_unique_quartz_init (gimp);
+#elif defined (__ANDROID__)
+  gui_unique_android_init (gimp);
+#else
+  gui_dbus_service_init (gimp);"""
+)
+patch_once(
+    "app/gui/gui-unique.c",
+    "gui_unique_android_exit ();",
+    """#elif defined (GDK_WINDOWING_QUARTZ)
+  gui_unique_quartz_exit ();
+#else
+  gui_dbus_service_exit ();""",
+    """#elif defined (GDK_WINDOWING_QUARTZ)
+  gui_unique_quartz_exit ();
+#elif defined (__ANDROID__)
+  gui_unique_android_exit ();
+#else
+  gui_dbus_service_exit ();"""
+)
+patch_once(
+    "app/gui/gui-unique.c",
+    "gui_unique_android_accept_cb",
+    """  gimp_ui_manager_activate_action (ui_manager, "file", "file-quit");
+
+  return FALSE;
+}
+
+#else
+
+static void
+gui_dbus_bus_acquired (GDBusConnection *connection,""",
+    """  gimp_ui_manager_activate_action (ui_manager, "file", "file-quit");
+
+  return FALSE;
+}
+
+#elif defined (__ANDROID__)
+
+static gboolean
+gui_unique_android_idle_open (gpointer user_data)
+{
+  GFile *file = G_FILE (user_data);
+
+  if (! unique_gimp)
+    {
+      g_object_unref (file);
+      return G_SOURCE_REMOVE;
+    }
+
+  if (! gimp_is_restored (unique_gimp))
+    return G_SOURCE_CONTINUE;
+
+  file_open_from_command_line (unique_gimp, file, FALSE, NULL);
+  g_object_unref (file);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+gui_unique_android_accept_cb (gint         fd,
+                              GIOCondition condition,
+                              gpointer     user_data)
+{
+  gint client_fd;
+
+  while ((client_fd = accept (fd, NULL, NULL)) >= 0)
+    {
+      gchar   buf[4096];
+      ssize_t total = 0;
+      ssize_t n;
+
+      while (total < (ssize_t) (sizeof (buf) - 1) &&
+             (n = read (client_fd, buf + total, sizeof (buf) - 1 - total)) > 0)
+        {
+          total += n;
+        }
+      close (client_fd);
+      buf[total] = '\\0';
+
+      if (total > 0 && unique_gimp)
+        {
+          gchar **lines = g_strsplit (buf, "\\n", -1);
+          for (gint i = 0; lines && lines[i]; i++)
+            {
+              g_strstrip (lines[i]);
+              if (lines[i][0] != '\\0')
+                {
+                  GFile *file = g_file_new_for_path (lines[i]);
+                  g_timeout_add (50, gui_unique_android_idle_open, file);
+                }
+            }
+          g_strfreev (lines);
+        }
+    }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+gui_unique_android_init (Gimp *gimp)
+{
+  const gchar        *rt;
+  struct sockaddr_un  addr;
+
+  g_return_if_fail (GIMP_IS_GIMP (gimp));
+  g_return_if_fail (unique_gimp == NULL);
+
+  unique_gimp = gimp;
+
+  rt = g_getenv ("XDG_RUNTIME_DIR");
+  if (! rt || ! rt[0])
+    return;
+
+  android_sock_path = g_build_filename (rt, "gimp-open.sock", NULL);
+  unlink (android_sock_path);
+
+  android_sock_fd = socket (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (android_sock_fd < 0)
+    return;
+
+  memset (&addr, 0, sizeof (addr));
+  addr.sun_family = AF_UNIX;
+  g_strlcpy (addr.sun_path, android_sock_path, sizeof (addr.sun_path));
+
+  if (bind (android_sock_fd, (struct sockaddr *) &addr, sizeof (addr)) != 0 ||
+      listen (android_sock_fd, 8) != 0)
+    {
+      close (android_sock_fd);
+      android_sock_fd = -1;
+      return;
+    }
+
+  android_watch_id = g_unix_fd_add (android_sock_fd, G_IO_IN,
+                                    gui_unique_android_accept_cb, NULL);
+}
+
+static void
+gui_unique_android_exit (void)
+{
+  if (android_watch_id)
+    {
+      g_source_remove (android_watch_id);
+      android_watch_id = 0;
+    }
+  if (android_sock_fd >= 0)
+    {
+      close (android_sock_fd);
+      android_sock_fd = -1;
+    }
+  if (android_sock_path)
+    {
+      unlink (android_sock_path);
+      g_clear_pointer (&android_sock_path, g_free);
+    }
+  unique_gimp = NULL;
+}
+
+#else
+
+static void
+gui_dbus_bus_acquired (GDBusConnection *connection,"""
+)
+
 print("All GIMP 3.2.8 Android 16 patches applied cleanly.")
 PYEOF

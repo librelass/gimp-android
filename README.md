@@ -20,7 +20,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
   - **3-finger tap:** Redo (`Ctrl+Y`)
   - **65 ms finger disambiguation:** prevents stray brush dots when placing multiple fingers for gestures (while keeping 0 ms latency for active stylus strokes).
 - **Draggable floating quick bar (`☰`):** starts collapsed so it never blocks GIMP's Tool Options; tap to expand **Undo / Redo**, sticky **Ctrl / Shift / Alt / Pan**, **Pen (Stylus-Only)** lock, **Soft Keyboard**, and **Open / Export** via Android's native Files picker (SAF).
-- **Android 16 ready:** 16 KB ELF page alignment across all 178 bundled `arm64-v8a` binaries, clean exit on **File → Quit** and Android Back gesture (with GIMP's unsaved-changes prompt).
+- **Android 16 ready:** 16 KB ELF page alignment across all 178 bundled `arm64-v8a` binaries, official Wilber adaptive + themed launcher icon, two-way Android/GIMP text clipboard sync, and clean exit on **File -> Quit** and Android Back gesture (with GIMP's unsaved-changes prompt).
 - **Supported image formats:** `XCF`, `PNG`, `JPEG`, `WebP`, `TIFF`, `PSD`, `BMP`, `GIF`, `SVG`, `ICO`, `DDS`, `TGA`, `PNM`, plus GIMP brushes/patterns and core GEGL/GIMP filters.
 
 ## Tested Hardware
@@ -32,8 +32,8 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
 3. First launch unpacks bundled themes, brushes, icons, and indexes plug-ins (~10–15 seconds once); subsequent launches are much faster.
 
 ### Opening & Exporting Files on Android
-- Tap **`☰ → Open`** to import an image from Android Files / Gallery straight into GIMP.
-- Save (`File → Save`) or export (`File → Export As...`) into GIMP's default **`workspace/`** folder, then tap **`☰ → Export`** to copy the latest saved/exported file out to Android Pictures, Downloads, or Drive.
+- Tap **`☰ -> Open`** (or open an image from Android Files / Gallery with GIMP) to import an image without overwriting existing workspace files and open it directly inside the running GIMP window.
+- Save (`File -> Save`) or export (`File -> Export As...`) into GIMP's default **`workspace/`** folder, then tap **`☰ -> Export`** to pick which workspace file to copy out to Android Pictures, Downloads, or Drive.
 
 ## Architecture
 - **`android-app/app/src/main/cpp/` (`libgimp_compositor.so`):**

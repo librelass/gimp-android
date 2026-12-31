@@ -28,7 +28,7 @@ object GimpNativeBridge {
     external fun nativeLaunchClient(openFilePath: String?): Boolean
     external fun nativeIsClientRunning(): Boolean
     external fun nativeRequestClientSaveAndPause()
-    external fun nativeOpenFileInClient(filePath: String)
+    external fun nativeOpenFileInClient(filePath: String): Boolean
 
     // Pointer / mouse input
     external fun nativePointerMotion(x: Float, y: Float, timeMs: Int)
@@ -56,6 +56,7 @@ object GimpNativeBridge {
 
     // Clipboard & diagnostics bridge
     external fun nativeSetClipboardText(text: String)
+    external fun nativePopOutgoingClipboardText(): String?
     external fun nativeGetStatusSummary(): String
     external fun nativeHasWaylandFrame(): Boolean
     external fun nativeHasClientExited(): Boolean

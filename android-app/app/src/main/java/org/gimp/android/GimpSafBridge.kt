@@ -18,10 +18,12 @@ object GimpSafBridge {
     fun importUriToWorkspace(context: Context, uri: Uri, workspaceDir: File): File? {
         return try {
             workspaceDir.mkdirs()
-            val displayName = queryDisplayName(context, uri)
+            val rawName = queryDisplayName(context, uri)
                 ?.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: "imported_${System.currentTimeMillis()}.png"
-            val dest = File(workspaceDir, displayName)
+            val dest = resolveUniqueDestFile(workspaceDir, rawName)
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(dest).use { output ->
                     input.copyTo(output, bufferSize = 65536)
@@ -33,6 +35,20 @@ object GimpSafBridge {
             Log.e(TAG, "Failed to import URI $uri", e)
             null
         }
+    }
+
+    private fun resolveUniqueDestFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var index = 2
+        while (candidate.exists() && index < 10000) {
+            candidate = File(dir, "${stem}_${index}${ext}")
+            index++
+        }
+        return candidate
     }
 
     fun exportFileToUri(context: Context, sourceFile: File, destUri: Uri): Boolean {
@@ -51,10 +67,23 @@ object GimpSafBridge {
         }
     }
 
-    fun findLatestWorkspaceFile(workspaceDir: File): File? {
+    fun listWorkspaceFiles(workspaceDir: File): List<File> {
         return workspaceDir.listFiles()
             ?.filter { it.isFile && !it.name.startsWith(".") }
-            ?.maxByOrNull { it.lastModified() }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+    }
+
+    fun findLatestWorkspaceFile(workspaceDir: File): File? {
+        return listWorkspaceFiles(workspaceDir).firstOrNull()
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        return when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format("%.1f KB", bytes / 1024.0)
+            else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+        }
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? {

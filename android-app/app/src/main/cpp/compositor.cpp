@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
@@ -129,8 +130,44 @@ struct TabletSeatClient {
 
 struct DataSourceState {
     wl_resource *resource = nullptr;
+    WaylandCompositor::WaylandState *ws = nullptr;
     std::vector<std::string> mimeTypes;
 };
+
+struct DataOfferState {
+    std::string text;
+};
+
+void offer_accept(wl_client *, wl_resource *, uint32_t, const char *) {}
+void offer_receive(wl_client *, wl_resource *res, const char *, int32_t fd) {
+    auto *offer = static_cast<DataOfferState *>(wl_resource_get_user_data(res));
+    if (!offer || fd < 0) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    std::string payload = offer->text;
+    std::thread([fd, data = std::move(payload)]() {
+        size_t written = 0;
+        while (written < data.size()) {
+            ssize_t n = write(fd, data.data() + written, data.size() - written);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+        close(fd);
+    }).detach();
+}
+void offer_destroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
+void offer_finish(wl_client *, wl_resource *) {}
+void offer_set_actions(wl_client *, wl_resource *, uint32_t, uint32_t) {}
+const struct wl_data_offer_interface kDataOfferIface = {
+    offer_accept, offer_receive, offer_destroy, offer_finish, offer_set_actions
+};
+void offer_destroy_cb(wl_resource *res) {
+    delete static_cast<DataOfferState *>(wl_resource_get_user_data(res));
+}
 
 } // namespace
 
@@ -149,6 +186,7 @@ struct WaylandCompositor::WaylandState {
     std::vector<wl_resource *> pointers;
     std::vector<wl_resource *> keyboards;
     std::vector<wl_resource *> touches;
+    std::vector<wl_resource *> dataDevices;
     std::vector<TabletSeatClient> tabletSeats;
 
     WlSurfaceState *pointerFocus = nullptr;
@@ -166,8 +204,27 @@ struct WaylandCompositor::WaylandState {
     uint32_t modsGroup = 0;
 
     std::string clipboardText;
+    wl_resource *currentClientDataSource = nullptr;
+    bool androidClipboardPending = false;
 
     uint32_t nextSerial() { return wl_display_next_serial(display); }
+
+    void sendAndroidSelectionToClient(wl_client *client) {
+        if (!client || clipboardText.empty()) return;
+        for (auto *dd : dataDevices) {
+            if (wl_resource_get_client(dd) != client) continue;
+            wl_resource *offer = wl_resource_create(
+                client, &wl_data_offer_interface, wl_resource_get_version(dd), 0);
+            if (!offer) continue;
+            wl_resource_set_implementation(
+                offer, &kDataOfferIface, new DataOfferState{clipboardText}, offer_destroy_cb);
+            wl_data_device_send_data_offer(dd, offer);
+            wl_data_offer_send_offer(offer, "text/plain;charset=utf-8");
+            wl_data_offer_send_offer(offer, "UTF8_STRING");
+            wl_data_offer_send_offer(offer, "text/plain");
+            wl_data_device_send_selection(dd, offer);
+        }
+    }
 
     void sendRenderSnapshot() {
         std::vector<RenderLayer> layers;
@@ -282,6 +339,9 @@ struct WaylandCompositor::WaylandState {
                 }
             }
             wl_array_release(&keys);
+            if (androidClipboardPending && !clipboardText.empty() && currentClientDataSource == nullptr) {
+                sendAndroidSelectionToClient(keyboardFocus->client);
+            }
         }
     }
 
@@ -716,7 +776,17 @@ struct WaylandCompositor::WaylandState {
                 break;
             }
             case InputEvent::Type::ClipboardText:
-                clipboardText = ev.text;
+                if (ev.text != clipboardText || currentClientDataSource != nullptr || !androidClipboardPending) {
+                    clipboardText = ev.text;
+                    androidClipboardPending = !clipboardText.empty();
+                    if (currentClientDataSource) {
+                        wl_data_source_send_cancelled(currentClientDataSource);
+                        currentClientDataSource = nullptr;
+                    }
+                    if (keyboardFocus && androidClipboardPending) {
+                        sendAndroidSelectionToClient(keyboardFocus->client);
+                    }
+                }
                 break;
             default:
                 break;
@@ -1271,7 +1341,7 @@ void bind_tablet_manager(wl_client *client, void *data, uint32_t ver, uint32_t i
     wl_resource_set_implementation(res, &kTabletMgrIface, data, nullptr);
 }
 
-// wl_data_device_manager (minimal clipboard support)
+// wl_data_device_manager (two-way Android <-> Wayland text clipboard sync)
 void ds_offer(wl_client *, wl_resource *res, const char *mime) {
     auto *ds = static_cast<DataSourceState *>(wl_resource_get_user_data(res));
     if (ds && mime) ds->mimeTypes.emplace_back(mime);
@@ -1280,21 +1350,111 @@ void ds_destroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
 void ds_set_actions(wl_client *, wl_resource *, uint32_t) {}
 const struct wl_data_source_interface kDataSourceIface = { ds_offer, ds_destroy, ds_set_actions };
 void ds_destroy_cb(wl_resource *res) {
-    delete static_cast<DataSourceState *>(wl_resource_get_user_data(res));
+    auto *ds = static_cast<DataSourceState *>(wl_resource_get_user_data(res));
+    if (ds) {
+        if (ds->ws && ds->ws->currentClientDataSource == res) {
+            ds->ws->currentClientDataSource = nullptr;
+        }
+        delete ds;
+    }
 }
 
 void dd_start_drag(wl_client *, wl_resource *, wl_resource *, wl_resource *, wl_resource *, uint32_t) {}
-void dd_set_selection(wl_client *, wl_resource *, wl_resource *, uint32_t) {}
+void dd_set_selection(wl_client *, wl_resource *ddRes, wl_resource *sourceRes, uint32_t) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(ddRes));
+    if (!ws) return;
+    if (ws->currentClientDataSource && ws->currentClientDataSource != sourceRes) {
+        wl_data_source_send_cancelled(ws->currentClientDataSource);
+    }
+    ws->currentClientDataSource = sourceRes;
+    if (!sourceRes) return;
+    ws->androidClipboardPending = false;
+
+    auto *ds = static_cast<DataSourceState *>(wl_resource_get_user_data(sourceRes));
+    if (!ds) return;
+
+    // Pick best UTF-8 text MIME type; leave non-text (e.g. image) copies untouched inside GIMP
+    std::string chosenMime;
+    const char *preferred[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain" };
+    for (const char *pref : preferred) {
+        for (const auto &m : ds->mimeTypes) {
+            if (m == pref) {
+                chosenMime = m;
+                break;
+            }
+        }
+        if (!chosenMime.empty()) break;
+    }
+    if (chosenMime.empty()) {
+        for (const auto &m : ds->mimeTypes) {
+            if (m.rfind("text/plain;", 0) == 0) {
+                chosenMime = m;
+                break;
+            }
+        }
+    }
+    if (chosenMime.empty()) return;
+
+    int pipeFds[2];
+    if (pipe2(pipeFds, O_CLOEXEC) != 0) return;
+
+    wl_data_source_send_send(sourceRes, chosenMime.c_str(), pipeFds[1]);
+    close(pipeFds[1]);
+    wl_display_flush_clients(ws->display);
+
+    auto outbox = ws->owner->clipboardOutbox();
+    int readFd = pipeFds[0];
+    std::thread([readFd, outbox]() {
+        std::string result;
+        char buf[4096];
+        constexpr size_t kMaxBytes = 256 * 1024;
+        while (result.size() < kMaxBytes) {
+            struct pollfd pfd{};
+            pfd.fd = readFd;
+            pfd.events = POLLIN;
+            int r = poll(&pfd, 1, 1500);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            ssize_t n = read(readFd, buf, std::min(sizeof(buf), kMaxBytes - result.size()));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            result.append(buf, static_cast<size_t>(n));
+        }
+        close(readFd);
+        if (!result.empty()) {
+            std::lock_guard<std::mutex> lk(outbox->mutex);
+            outbox->text = std::move(result);
+            outbox->hasNew = true;
+        }
+    }).detach();
+}
 void dd_release(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
 const struct wl_data_device_interface kDataDeviceIface = { dd_start_drag, dd_set_selection, dd_release };
+void dd_destroy_cb(wl_resource *res) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(res));
+    if (ws) ws->dataDevices.erase(std::remove(ws->dataDevices.begin(), ws->dataDevices.end(), res), ws->dataDevices.end());
+}
 
 void ddm_create_data_source(wl_client *client, wl_resource *res, uint32_t id) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(res));
     wl_resource *ds = wl_resource_create(client, &wl_data_source_interface, wl_resource_get_version(res), id);
-    wl_resource_set_implementation(ds, &kDataSourceIface, new DataSourceState(), ds_destroy_cb);
+    auto *state = new DataSourceState();
+    state->resource = ds;
+    state->ws = ws;
+    wl_resource_set_implementation(ds, &kDataSourceIface, state, ds_destroy_cb);
 }
 void ddm_get_data_device(wl_client *client, wl_resource *res, uint32_t id, wl_resource *) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(res));
     wl_resource *dd = wl_resource_create(client, &wl_data_device_interface, wl_resource_get_version(res), id);
-    wl_resource_set_implementation(dd, &kDataDeviceIface, wl_resource_get_user_data(res), nullptr);
+    wl_resource_set_implementation(dd, &kDataDeviceIface, ws, dd_destroy_cb);
+    if (ws) {
+        ws->dataDevices.push_back(dd);
+        if (ws->keyboardFocus && ws->keyboardFocus->client == client &&
+            ws->androidClipboardPending && !ws->clipboardText.empty() &&
+            ws->currentClientDataSource == nullptr) {
+            ws->sendAndroidSelectionToClient(client);
+        }
+    }
 }
 const struct wl_data_device_manager_interface kDdmIface = { ddm_create_data_source, ddm_get_data_device };
 void bind_ddm(wl_client *client, void *data, uint32_t ver, uint32_t id) {
@@ -1315,6 +1475,7 @@ WaylandCompositor::~WaylandCompositor() {
 
 bool WaylandCompositor::initialize(const LaunchConfig &cfg) {
     if (running_.load()) return true;
+    signal(SIGPIPE, SIG_IGN);
     config_ = cfg;
     config_.waylandDisplay = "w0";
     displayScale_ = cfg.displayScale > 0.25f ? cfg.displayScale : 1.5f;
@@ -1410,8 +1571,17 @@ bool WaylandCompositor::isClientRunning() const {
     return launcher_.isRunning();
 }
 
-void WaylandCompositor::openFileInClient(const std::string &filePath) {
-    launcher_.openFileInRunningInstance(config_, filePath);
+bool WaylandCompositor::openFileInClient(const std::string &filePath) {
+    return launcher_.openFileInRunningInstance(config_, filePath);
+}
+
+bool WaylandCompositor::popOutgoingClipboardText(std::string &outText) {
+    std::lock_guard<std::mutex> lk(clipboardOutbox_->mutex);
+    if (!clipboardOutbox_->hasNew) return false;
+    outText = std::move(clipboardOutbox_->text);
+    clipboardOutbox_->text.clear();
+    clipboardOutbox_->hasNew = false;
+    return true;
 }
 
 void WaylandCompositor::requestSaveAndPause() {
