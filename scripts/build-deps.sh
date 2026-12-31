@@ -402,8 +402,13 @@ new = """#if defined (__FreeBSD__)
             if (ret >= 0) { unlink (tmpl); fcntl (ret, F_SETFD, FD_CLOEXEC); }
           }
 #else"""
+old_fallback = "if (ret < 0 && errno == ENOSYS)\n            force_shm_open = TRUE;"
+new_fallback = "if (ret < 0)\n            force_shm_open = TRUE;"
+if old_fallback in t:
+    t = t.replace(old_fallback, new_fallback, 1)
 if old in t and "defined (__ANDROID__)" not in t:
-    p.write_text(t.replace(old, new, 1))
+    t = t.replace(old, new, 1)
+p.write_text(t)
 PYEOF
         meson_build "gtk3" "gtk+-3.24.43" \
             -Dx11_backend=false -Dwayland_backend=true -Dbroadway_backend=false \
@@ -514,6 +519,31 @@ if "#ifdef __ANDROID__" not in ict:
         1
     )
     ic.write_text(ict)
+
+ih = d / "babl-internal.h"
+iht = ih.read_text()
+old_log = """#ifdef __ANDROID_API__
+  __android_log_vprint (ANDROID_LOG_DEBUG, "BABL",
+                        fmt, varg);
+#else
+  vfprintf (stderr, fmt, varg);
+  fprintf (stderr, "\\n");
+  fflush (NULL);
+#endif"""
+new_log = """#ifdef __ANDROID_API__
+  {
+    va_list varg_copy;
+    va_copy (varg_copy, varg);
+    __android_log_vprint (ANDROID_LOG_DEBUG, "BABL", fmt, varg_copy);
+    va_end (varg_copy);
+  }
+#endif
+  vfprintf (stderr, fmt, varg);
+  fprintf (stderr, "\\n");
+  fflush (stderr);"""
+if old_log in iht:
+    iht = iht.replace(old_log, new_log, 1)
+    ih.write_text(iht)
 PYEOF
         meson_build "babl" "babl-0.1.118" \
             -Denable-gir=false -Denable-vapi=false -Dwith-docs=false -Dgi-docgen=disabled -Dwith-lcms=enabled -Denable-sse=false -Denable-mmx=false

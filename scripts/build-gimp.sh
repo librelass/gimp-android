@@ -9,6 +9,17 @@ CROSS_FILE="$BUILD_DIR/android-arm64-cross.ini"
 GIMP_BUILD="$BUILD_DIR/arm64/gimp-3.2.8-build"
 GIMP_STAGE="$BUILD_DIR/arm64/gimp-stage"
 
+if [ ! -d "$GIMP_SRC" ]; then
+    if [ -f "$DOWNLOADS_DIR/gimp-3.2.8.tar.xz" ]; then
+        echo "=== Extracting GIMP 3.2.8 source tarball into $GIMP_SRC ==="
+        mkdir -p "$(dirname "$GIMP_SRC")"
+        tar -xf "$DOWNLOADS_DIR/gimp-3.2.8.tar.xz" -C "$(dirname "$GIMP_SRC")"
+    else
+        echo "ERROR: GIMP 3.2.8 source not found at $GIMP_SRC. Run ./scripts/download-deps.sh gimp first."
+        exit 1
+    fi
+fi
+
 "$PROJECT_ROOT/scripts/patch-gimp.sh"
 "$PROJECT_ROOT/scripts/gen-meson-cross.sh"
 

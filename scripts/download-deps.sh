@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads upstream source tarballs for GIMP 3.2.8 Android arm64-v8a port.
-# Usage: download-deps.sh [stage0|stage1|stage2|stage3|all]
+# Usage: download-deps.sh [stage0|stage1|stage2|stage3|gimp|all]
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
@@ -75,6 +75,10 @@ if [ "$STAGE" = "stage3" ] || [ "$STAGE" = "all" ]; then
     fetch "curl-8.11.0.tar.xz"          "https://curl.se/download/curl-8.11.0.tar.xz"
     fetch "libxmlb-0.3.21.tar.xz"       "https://github.com/hughsie/libxmlb/releases/download/0.3.21/libxmlb-0.3.21.tar.xz"
     fetch "appstream-1.0.4.tar.gz"      "https://github.com/ximion/appstream/archive/refs/tags/v1.0.4.tar.gz"
+fi
+
+if [ "$STAGE" = "gimp" ] || [ "$STAGE" = "all" ]; then
+    fetch "gimp-3.2.8.tar.xz"           "https://download.gimp.org/gimp/v3.2/gimp-3.2.8.tar.xz"
 fi
 
 echo "Done fetching stage: $STAGE"

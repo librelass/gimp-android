@@ -104,6 +104,62 @@ build_host_gdk_pixbuf_tools() {
     touch "$STAMPS_DIR/host-gdk-pixbuf"
 }
 
+install_host_helpers() {
+    mkdir -p "$HOST_TOOLS/bin" "$HOST_TOOLS/lib/pkgconfig"
+
+    # Host wayland-scanner pkg-config entry for Meson cross-builds (wayland 1.23+)
+    local ws_bin
+    ws_bin="$(command -v wayland-scanner || true)"
+    if [ -z "$ws_bin" ]; then
+        echo "ERROR: wayland-scanner not found in PATH. Install your distro's wayland-devel / libwayland-dev package."
+        exit 1
+    fi
+    local ws_ver
+    ws_ver="$("$ws_bin" --version 2>&1 | awk '{print $NF}' | head -n 1)"
+    ws_ver="${ws_ver:-1.23.1}"
+    cat > "$HOST_TOOLS/lib/pkgconfig/wayland-scanner.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+datarootdir=\${prefix}/share
+pkgdatadir=\${datarootdir}/wayland
+wayland_scanner=${ws_bin}
+
+Name: Wayland Scanner
+Description: Wayland scanner
+Version: ${ws_ver}
+EOF
+
+    # Host drop-in replacement for GIMP's colorsvg2png build helper using host Rsvg + Cairo
+    cat > "$HOST_TOOLS/bin/colorsvg2png" <<'PYEOF'
+#!/usr/bin/env python3
+"""Host drop-in replacement for GIMP's colorsvg2png build helper using host Rsvg + Cairo."""
+import sys
+import gi
+gi.require_version("Rsvg", "2.0")
+import cairo
+from gi.repository import Rsvg
+
+if len(sys.argv) != 4:
+    sys.stderr.write("Usage: colorsvg2png svg-image png-output size\n")
+    sys.exit(1)
+
+svg_path, png_path, size_str = sys.argv[1], sys.argv[2], sys.argv[3]
+size = int(size_str)
+
+handle = Rsvg.Handle.new_from_file(svg_path)
+surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+ctx = cairo.Context(surface)
+viewport = Rsvg.Rectangle()
+viewport.x = 0.0
+viewport.y = 0.0
+viewport.width = float(size)
+viewport.height = float(size)
+handle.render_document(ctx, viewport)
+surface.write_to_png(png_path)
+PYEOF
+    chmod +x "$HOST_TOOLS/bin/colorsvg2png"
+}
+
 build_host_gperf
 build_host_bison
 build_host_zlib
@@ -112,6 +168,7 @@ build_host_pcre2
 build_host_glib_tools
 build_host_libpng
 build_host_gdk_pixbuf_tools
+install_host_helpers
 
 echo "Host build tools ready in $HOST_TOOLS/bin:"
 ls -la "$HOST_TOOLS/bin"

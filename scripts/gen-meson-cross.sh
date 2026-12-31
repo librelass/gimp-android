@@ -3,6 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
 CROSS_FILE="$BUILD_DIR/android-arm64-cross.ini"
+WAYLAND_SCANNER_BIN="$(command -v wayland-scanner || echo /usr/bin/wayland-scanner)"
 
 cat > "$CROSS_FILE" <<EOF
 [binaries]
@@ -19,7 +20,7 @@ glib-mkenums = '${HOST_TOOLS}/bin/glib-mkenums'
 gdbus-codegen = '${HOST_TOOLS}/bin/gdbus-codegen'
 gdk-pixbuf-pixdata = '${HOST_TOOLS}/bin/gdk-pixbuf-pixdata'
 gdk-pixbuf-csource = '${HOST_TOOLS}/bin/gdk-pixbuf-csource'
-wayland-scanner = '/usr/bin/wayland-scanner'
+wayland-scanner = '${WAYLAND_SCANNER_BIN}'
 
 [built-in options]
 c_args = ['-O2', '-fPIC', '-I${SYSROOT}/include']
@@ -44,12 +45,6 @@ cpu = 'aarch64'
 endian = 'little'
 EOF
 
-cat > "${PROJECT_ROOT}/scripts/android-pkg-config" <<EOF
-#!/usr/bin/env bash
-export PKG_CONFIG_LIBDIR="${SYSROOT}/lib/pkgconfig:${SYSROOT}/share/pkgconfig"
-export PKG_CONFIG_PATH=""
-exec /usr/bin/pkg-config "\$@"
-EOF
 chmod +x "${PROJECT_ROOT}/scripts/android-pkg-config" "${PROJECT_ROOT}/scripts/android-cc" "${PROJECT_ROOT}/scripts/android-cxx"
 
 echo "Generated Meson cross-file at $CROSS_FILE"

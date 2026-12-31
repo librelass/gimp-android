@@ -4,6 +4,12 @@ A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablet
 
 Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 3.2.8**, **GTK 3 (Wayland)**, **GEGL**, **babl**, **MyPaint brushes**, **Adwaita symbolic icons**, and 25+ core file & filter plug-ins inside one installable Android app, backed by an in-app native Wayland compositor and OpenGL ES 3.2 renderer.
 
+## Screenshots (Lenovo Idea Tab, Android 16)
+
+| GIMP 3.2.8 Running Natively on Android 16 | Paintbrush with Active Stylus Pressure |
+| :---: | :---: |
+| ![GIMP 3.2.8 Welcome on Android 16 tablet](docs/screenshots/gimp-3.2.8-welcome-tablet.png) | ![GIMP 3.2.8 canvas with Lenovo Pen pressure stroke](docs/screenshots/gimp-3.2.8-canvas-stylus.png) |
+
 ## Features
 - **Full genuine GIMP 3.2.8** in a single standalone `.apk` (~36 MB).
 - **Active stylus support (Lenovo Pen / USI / MPP):** pressure sensitivity, tilt X/Y, hover cursor, eraser end, barrel buttons, and 350 ms hardware palm rejection over native Wayland `zwp_tablet_v2`.
@@ -40,19 +46,19 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
   - End-to-end cross-compilation toolchain targeting Android NDK r28c (`arm64-v8a`, API 29+, `-Wl,-z,max-page-size=16384`, unversioned SONAMEs), including Android-specific fixes for `babl` (`~~` tilde path handling on Android 11–16), `gegl`, `gtk+ 3`, and `gimp 3.2.8`.
 
 ## Building from Source (Linux x86_64 Host)
-Prerequisites: Android SDK (API 36), Android NDK r28c, CMake 3.22+, JDK 17+, Meson, Ninja, Python 3, `pkg-config`, `xkeyboard-config`, `adwaita-icon-theme`, `hicolor-icon-theme`, and official GIMP 3.2.8 source tarball placed in `third_party/gimp-3.2.8/`.
+Prerequisites: Android SDK (API 36), Android NDK r28c, CMake 3.22+, JDK 17+, Meson, Ninja, Python 3 (`python3-gobject`, `python3-cairo`, `librsvg2`), `pkg-config`, `wayland-scanner`, `xkeyboard-config`, `adwaita-icon-theme`, and `hicolor-icon-theme`.
 
 ```bash
-# 1. Download upstream dependency tarballs (Wayland, GLib, GTK 3, Cairo, Pango, babl, GEGL, etc.)
+# 1. Download all upstream dependency tarballs + official GIMP 3.2.8 source
 ./scripts/download-deps.sh all
 
-# 2. Build host-native code-generation tools
+# 2. Build host-native code-generation tools (gperf, bison, glib, gdk-pixbuf, colorsvg2png, wayland-scanner.pc)
 ./scripts/build-host-tools.sh
 
 # 3. Cross-compile arm64-v8a sysroot (Stages 1-3)
 ./scripts/build-deps.sh all
 
-# 4. Patch, cross-compile, and stage GIMP 3.2.8 + plug-ins + assets into android-app/
+# 4. Extract, patch, cross-compile, and stage GIMP 3.2.8 + plug-ins + assets into android-app/
 ./scripts/build-gimp.sh
 
 # 5. Verify 16 KB ELF alignment and shared library closure
