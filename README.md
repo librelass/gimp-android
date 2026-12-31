@@ -1,6 +1,6 @@
 # GIMP 3.2.8 for Android Tablets
 
-A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablets (Android 10–16, 16 KB ELF page-aligned)—no Termux, no external X11/VNC app, and no root required.
+A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablets (Android 10-16, 16 KB ELF page-aligned). No Termux, no external X11/VNC app, and no root required.
 
 Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 3.2.8**, **GTK 3 (Wayland)**, **GEGL**, **babl**, **MyPaint brushes**, **Adwaita symbolic icons**, and 25+ core file & filter plug-ins inside one installable Android app, backed by an in-app native Wayland compositor and OpenGL ES 3.2 renderer.
 
@@ -18,7 +18,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
 - **Supported image formats:** `XCF`, `PNG`, `JPEG`, `WebP`, `TIFF`, `PSD`, `BMP`, `GIF`, `SVG`, `ICO`, `DDS`, `TGA`, `PNM`, plus GIMP brushes/patterns and core GEGL/GIMP filters.
 
 ## Tested Hardware
-- **Lenovo Idea Tab (`TB336FU`)** — MediaTek Dimensity 6300 (`arm64-v8a`), Mali-G57 MC2 (OpenGL ES 3.2), 6 GB RAM, Android 16 (API 36), active stylus.
+- **Lenovo Idea Tab (`TB336FU`):** MediaTek Dimensity 6300 (`arm64-v8a`), Mali-G57 MC2 (OpenGL ES 3.2), 6 GB RAM, Android 16 (API 36), active stylus.
 
 ## Install Prebuilt APK
 1. Download the latest `GIMP-3.2.8-android-arm64-tablet.apk` from [**Releases**](https://github.com/librelass/gimp-android/releases).
@@ -63,4 +63,4 @@ cd android-app && ./gradlew assembleRelease
 ```
 
 ## License
-Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE), matching upstream [GIMP](https://www.gimp.org/).
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE), matching upstream [GIMP](https://www.gimp.org/).
