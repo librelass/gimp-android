@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Android NDK clang C wrapper:
+# 1. Enforces Android 16 16KB ELF page alignment (-Wl,-z,max-page-size=16384) when linking
+# 2. Normalizes -Wl,-soname,libfoo.so.X.Y -> -Wl,-soname,libfoo.so so Android PackageManager
+#    can extract every library into nativeLibraryDir and linker64 resolves DT_NEEDED cleanly.
+set -euo pipefail
+
+REAL_CC="${TOOLCHAIN}/bin/${CLANG_TARGET}-clang"
+args=()
+is_linking=1
+skip_next_soname=0
+
+for arg in "$@"; do
+    if [ "$skip_next_soname" -eq 1 ]; then
+        # Rewrite libfoo.so.1.2.3 or -Wl,libfoo.so.1.2.3 -> libfoo.so / -Wl,libfoo.so
+        norm="$(printf '%s' "$arg" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+        args+=("$norm")
+        skip_next_soname=0
+        continue
+    fi
+    case "$arg" in
+        -c|-E|-S|-M|-MM)
+            is_linking=0
+            args+=("$arg")
+            ;;
+        -soname|-h|-Wl,-soname|-Wl,-h)
+            args+=("$arg")
+            skip_next_soname=1
+            ;;
+        -Wl,-soname,*)
+            soname="${arg#-Wl,-soname,}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -Wl,-soname=*)
+            soname="${arg#-Wl,-soname=}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -Wl,-h,*)
+            soname="${arg#-Wl,-h,}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -lpthread|-lrt)
+            # Built into Android Bionic libc
+            ;;
+        *)
+            args+=("$arg")
+            ;;
+    esac
+done
+
+if [ "$is_linking" -eq 1 ]; then
+    args+=("-Wl,-z,max-page-size=16384")
+fi
+
+exec "$REAL_CC" "${args[@]}"

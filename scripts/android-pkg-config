@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SYSROOT_DIR="${SYSROOT:-$(cd "$SCRIPT_DIR/.." && pwd)/sysroot}"
+export PKG_CONFIG_LIBDIR="${SYSROOT_DIR}/lib/pkgconfig:${SYSROOT_DIR}/share/pkgconfig"
+export PKG_CONFIG_PATH=""
+exec /usr/bin/pkg-config "$@"

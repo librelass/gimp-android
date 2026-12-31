@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Android NDK clang++ C++ wrapper with 16KB page alignment & unversioned SONAME normalization.
+set -euo pipefail
+
+REAL_CXX="${TOOLCHAIN}/bin/${CLANG_TARGET}-clang++"
+args=()
+is_linking=1
+skip_next_soname=0
+
+for arg in "$@"; do
+    if [ "$skip_next_soname" -eq 1 ]; then
+        norm="$(printf '%s' "$arg" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+        args+=("$norm")
+        skip_next_soname=0
+        continue
+    fi
+    case "$arg" in
+        -c|-E|-S|-M|-MM)
+            is_linking=0
+            args+=("$arg")
+            ;;
+        -soname|-h|-Wl,-soname|-Wl,-h)
+            args+=("$arg")
+            skip_next_soname=1
+            ;;
+        -Wl,-soname,*)
+            soname="${arg#-Wl,-soname,}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -Wl,-soname=*)
+            soname="${arg#-Wl,-soname=}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -Wl,-h,*)
+            soname="${arg#-Wl,-h,}"
+            norm="$(printf '%s' "$soname" | sed -E 's/\.so(\.[0-9]+)+$/.so/')"
+            args+=("-Wl,-soname,${norm}")
+            ;;
+        -lpthread|-lrt)
+            ;;
+        *)
+            args+=("$arg")
+            ;;
+    esac
+done
+
+if [ "$is_linking" -eq 1 ]; then
+    args+=("-Wl,-z,max-page-size=16384")
+fi
+
+exec "$REAL_CXX" "${args[@]}"

@@ -1,0 +1,415 @@
+package org.gimp.android
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.io.File
+import java.util.concurrent.Executors
+
+class GimpActivity : AppCompatActivity() {
+
+    companion object {
+        private const val TAG = "GimpActivity"
+    }
+
+    private lateinit var surfaceView: GimpSurfaceView
+    private lateinit var statusContainer: LinearLayout
+    private lateinit var statusTitle: TextView
+    private lateinit var statusLogView: TextView
+    private lateinit var statusLogScroll: ScrollView
+    private lateinit var statusButtonRow: LinearLayout
+    private lateinit var workspaceDir: File
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var compositorInitialized = false
+    private var pendingOpenPath: String? = null
+    private var launchStartedAtMs = 0L
+
+    private val statusPoller = object : Runnable {
+        override fun run() {
+            if (!compositorInitialized || isFinishing) return
+            val running = GimpNativeBridge.nativeIsClientRunning()
+            val exited = GimpNativeBridge.nativeHasClientExited()
+            val exitCode = GimpNativeBridge.nativeLastClientExitCode()
+            val hasFrame = GimpNativeBridge.nativeHasWaylandFrame()
+
+            if (!running && exited) {
+                if (exitCode == 0) {
+                    // User chose File -> Quit cleanly inside GIMP: close the Android app smoothly!
+                    finishAndRemoveTask()
+                    return
+                }
+                // Unexpected exit / crash: show logs with Restart, Copy Logs, and Close buttons
+                statusTitle.text = if (hasFrame) {
+                    "GIMP stopped unexpectedly (code $exitCode)"
+                } else {
+                    "GIMP stopped before opening a window"
+                }
+                statusLogView.text = GimpNativeBridge.nativeGetDiagnosticLogs()
+                statusLogScroll.post { statusLogScroll.fullScroll(View.FOCUS_DOWN) }
+                statusButtonRow.visibility = View.VISIBLE
+                statusContainer.visibility = View.VISIBLE
+                return
+            }
+
+            if (hasFrame) {
+                statusContainer.visibility = View.GONE
+                // Keep watching lightly so File -> Quit cleanly closes the Android activity
+                uiHandler.postDelayed(this, 500L)
+                return
+            }
+
+            val logs = GimpNativeBridge.nativeGetDiagnosticLogs()
+            val elapsedSec = ((System.currentTimeMillis() - launchStartedAtMs) / 1000L).coerceAtLeast(0L)
+            statusTitle.text = "Starting GIMP 3.2.8... (${elapsedSec}s)"
+            statusLogView.text = logs
+            statusLogScroll.post { statusLogScroll.fullScroll(View.FOCUS_DOWN) }
+            statusButtonRow.visibility = if (elapsedSec >= 10L) View.VISIBLE else View.GONE
+            statusContainer.visibility = View.VISIBLE
+
+            uiHandler.postDelayed(this, 500L)
+        }
+    }
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            ioExecutor.execute {
+                val imported = GimpSafBridge.importUriToWorkspace(this, uri, workspaceDir)
+                runOnUiThread {
+                    if (imported != null) {
+                        Toast.makeText(this, "Opening ${imported.name}", Toast.LENGTH_SHORT).show()
+                        GimpNativeBridge.nativeOpenFileInClient(imported.absolutePath)
+                    } else {
+                        Toast.makeText(this, "Could not import selected file", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private val exportDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            ioExecutor.execute {
+                val latest = GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
+                val ok = latest != null && GimpSafBridge.exportFileToUri(this, latest, uri)
+                runOnUiThread {
+                    if (ok) {
+                        Toast.makeText(this, "Exported ${latest.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Save/Export your image inside GIMP to workspace/ first",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        enableImmersiveMode()
+
+        workspaceDir = File(filesDir, "workspace").apply { mkdirs() }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        }
+
+        surfaceView = GimpSurfaceView(this)
+        root.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val quickBar = GimpToolbarOverlay(
+            context = this,
+            onOpenFile = { openDocumentLauncher.launch(arrayOf("image/*", "application/octet-stream", "*/*")) },
+            onExportFile = {
+                val latest = GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
+                exportDocumentLauncher.launch(latest?.name ?: "artwork.png")
+            },
+            onToggleKeyboard = { toggleSoftKeyboard() },
+            onToggleStylusOnly = { enabled ->
+                surfaceView.stylusOnlyMode = enabled
+                Toast.makeText(
+                    this,
+                    if (enabled) "Stylus-only painting ON" else "Finger + Stylus painting ON",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
+        root.addView(
+            quickBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            ).apply {
+                marginStart = (12 * resources.displayMetrics.density).toInt()
+                bottomMargin = (46 * resources.displayMetrics.density).toInt()
+            }
+        )
+
+        statusContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.argb(225, 22, 22, 28))
+                cornerRadius = 18f
+                setStroke(2, Color.parseColor("#444857"))
+            }
+            setPadding(24, 18, 24, 18)
+        }
+        statusTitle = TextView(this).apply {
+            setTextColor(Color.parseColor("#FFFFFF"))
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            text = "Initializing GIMP 3.2.8 for Android..."
+        }
+        val density = resources.displayMetrics.density
+        statusLogView = TextView(this).apply {
+            setTextColor(Color.parseColor("#C8D0DC"))
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
+            text = "Preparing resources..."
+        }
+        statusLogScroll = ScrollView(this).apply {
+            addView(statusLogView)
+        }
+        statusButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            val restartBtn = Button(this@GimpActivity).apply {
+                text = "Restart GIMP"
+                isAllCaps = false
+                setOnClickListener {
+                    ioExecutor.execute {
+                        launchStartedAtMs = System.currentTimeMillis()
+                        GimpNativeBridge.nativeLaunchClient(null)
+                    }
+                    uiHandler.removeCallbacks(statusPoller)
+                    uiHandler.postDelayed(statusPoller, 300L)
+                }
+            }
+            val copyBtn = Button(this@GimpActivity).apply {
+                text = "Copy Logs"
+                isAllCaps = false
+                setOnClickListener {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("GIMP Android Logs", statusLogView.text))
+                    Toast.makeText(this@GimpActivity, "Diagnostic logs copied", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val closeBtn = Button(this@GimpActivity).apply {
+                text = "Close App"
+                isAllCaps = false
+                setOnClickListener { finishAndRemoveTask() }
+            }
+            addView(restartBtn)
+            addView(copyBtn)
+            addView(closeBtn)
+        }
+        statusContainer.addView(statusTitle)
+        statusContainer.addView(
+            statusLogScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (180 * density).toInt())
+        )
+        statusContainer.addView(statusButtonRow)
+
+        root.addView(
+            statusContainer,
+            FrameLayout.LayoutParams(
+                (560 * density).toInt(),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = (18 * density).toInt() }
+        )
+
+        setContentView(root)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (compositorInitialized &&
+                    GimpNativeBridge.nativeIsClientRunning() &&
+                    GimpNativeBridge.nativeHasWaylandFrame()
+                ) {
+                    // Forward Ctrl+Q so GIMP prompts to save unsaved changes, or exits cleanly to close the app
+                    GimpNativeBridge.nativeSendShortcut('q'.code, ctrl = true, shift = false, alt = false)
+                } else {
+                    finishAndRemoveTask()
+                }
+            }
+        })
+        handleIncomingIntent(intent)
+        bootstrapGimpRuntime()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        ioExecutor.execute {
+            val file = GimpSafBridge.importUriToWorkspace(this, uri, workspaceDir)
+            if (file != null) {
+                if (compositorInitialized && GimpNativeBridge.nativeIsClientRunning()) {
+                    GimpNativeBridge.nativeOpenFileInClient(file.absolutePath)
+                } else {
+                    pendingOpenPath = file.absolutePath
+                }
+            }
+        }
+    }
+
+    private fun bootstrapGimpRuntime() {
+        ioExecutor.execute {
+            try {
+                val prefixDir = GimpAssetExtractor.ensureExtracted(this) { msg ->
+                    runOnUiThread { statusTitle.text = msg }
+                }
+                val runtimeDir = File(cacheDir, "r").apply { mkdirs() }
+                val ok = GimpNativeBridge.nativeInit(
+                    runtimeDir = runtimeDir.absolutePath,
+                    nativeLibDir = applicationInfo.nativeLibraryDir,
+                    filesDir = prefixDir.absolutePath,
+                    cacheDir = cacheDir.absolutePath,
+                    workspaceDir = workspaceDir.absolutePath,
+                    displayScale = surfaceView.displayScale
+                )
+                compositorInitialized = ok
+                if (!ok) {
+                    runOnUiThread {
+                        statusTitle.text = "Failed to start native Wayland compositor"
+                        statusLogView.text = GimpNativeBridge.nativeGetDiagnosticLogs()
+                        statusButtonRow.visibility = View.VISIBLE
+                    }
+                    return@execute
+                }
+
+                syncAndroidClipboardToNative()
+
+                runOnUiThread { statusTitle.text = "Launching GIMP 3.2.8..." }
+                launchStartedAtMs = System.currentTimeMillis()
+                val launched = GimpNativeBridge.nativeLaunchClient(pendingOpenPath)
+                pendingOpenPath = null
+
+                runOnUiThread {
+                    if (launched) {
+                        uiHandler.removeCallbacks(statusPoller)
+                        uiHandler.postDelayed(statusPoller, 400L)
+                    } else {
+                        statusTitle.text = GimpNativeBridge.nativeGetStatusSummary()
+                        statusLogView.text = GimpNativeBridge.nativeGetDiagnosticLogs()
+                        statusButtonRow.visibility = View.VISIBLE
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Bootstrap error", t)
+                runOnUiThread {
+                    statusTitle.text = "Startup error: ${t.message}"
+                    statusLogView.text = Log.getStackTraceString(t)
+                    statusButtonRow.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun syncAndroidClipboardToNative() {
+        runOnUiThread {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    val txt = clip.getItemAt(0).coerceToText(this)?.toString()
+                    if (!txt.isNullOrEmpty()) {
+                        GimpNativeBridge.nativeSetClipboardText(txt)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private var softKeyboardVisible = false
+
+    private fun toggleSoftKeyboard() {
+        surfaceView.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (softKeyboardVisible) {
+            imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
+            softKeyboardVisible = false
+        } else {
+            imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+            softKeyboardVisible = true
+        }
+    }
+
+    private fun enableImmersiveMode() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enableImmersiveMode()
+            syncAndroidClipboardToNative()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (compositorInitialized) {
+            GimpNativeBridge.nativeRequestClientSaveAndPause()
+        }
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(statusPoller)
+        if (isFinishing && compositorInitialized) {
+            GimpNativeBridge.nativeShutdown()
+            compositorInitialized = false
+        }
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+}

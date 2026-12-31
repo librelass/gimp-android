@@ -1,0 +1,528 @@
+package org.gimp.android
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.util.AttributeSet
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+/**
+ * Full-screen tablet drawing surface backed by our in-app native Wayland + GLES 3.2 compositor.
+ *
+ * Input architecture (modeled after Krita on Android):
+ * - Lenovo Tab Pen / Active Stylus -> native Wayland zwp_tablet_v2 (subpixel x/y, pressure, tilt, hover, eraser, barrel buttons)
+ * - Hardware Palm Rejection -> suppresses stray finger touches while stylus is hovering/drawing (+ 350ms cooldown)
+ * - 2-finger pinch -> smooth canvas zoom (Ctrl + Wheel at focal point)
+ * - 2-finger drag -> smooth canvas pan (Middle-mouse drag)
+ * - 2-finger quick tap -> Undo (Ctrl+Z), 3-finger quick tap -> Redo (Ctrl+Y)
+ * - Physical mouse / Lenovo Keyboard Cover -> direct wl_pointer + wl_keyboard passthrough
+ */
+class GimpSurfaceView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null
+) : SurfaceView(context, attrs), SurfaceHolder.Callback {
+
+    companion object {
+        private const val BTN_LEFT = 0x110
+        private const val BTN_RIGHT = 0x111
+        private const val BTN_MIDDLE = 0x112
+        private const val BTN_STYLUS = 0x14b
+        private const val BTN_STYLUS2 = 0x14c
+
+        private const val PALM_COOLDOWN_MS = 350L
+        private const val TAP_MAX_DURATION_MS = 260L
+        private const val TAP_MAX_SLOP_PX = 36f
+        private const val FINGER_DISAMBIG_DELAY_MS = 65L
+        private const val FINGER_DRAG_SLOP_PX = 16f
+    }
+
+    var displayScale: Float = computeOptimalDisplayScale()
+    var stylusOnlyMode: Boolean = false
+
+    private var stylusInProximity = false
+    private var stylusIsDown = false
+    private var lastStylusEventTimeMs = 0L
+    private var lastStylusButtons = 0
+
+    // Multi-touch gesture state (2-finger pan/zoom & 2/3-finger tap undo/redo)
+    private var multiTouchActive = false
+    private var maxFingerCount = 0
+    private var gestureStartTimeMs = 0L
+    private var gestureStartMidX = 0f
+    private var gestureStartMidY = 0f
+    private var prevMidX = 0f
+    private var prevMidY = 0f
+    private var prevSpan = 0f
+    private var gestureMoved = false
+    private var middlePanPressed = false
+    private var zoomAccumulator = 0f
+
+    // Track single-finger pointer emulation with short multi-touch disambiguation window
+    // so 2-finger pan/zoom/undo and 3-finger redo NEVER paint stray dots on the canvas.
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var singleTouchPointerActive = false
+    private var pendingSingleDown = false
+    private var pendingDownLogicalX = 0f
+    private var pendingDownLogicalY = 0f
+    private var pendingDownRawX = 0f
+    private var pendingDownRawY = 0f
+    private var pendingDownTimeMs = 0
+
+    private val commitSingleDownRunnable = Runnable {
+        if (pendingSingleDown && !multiTouchActive && !stylusIsDown && !stylusInProximity) {
+            pendingSingleDown = false
+            singleTouchPointerActive = true
+            GimpNativeBridge.nativePointerMotion(pendingDownLogicalX, pendingDownLogicalY, pendingDownTimeMs)
+            GimpNativeBridge.nativePointerButton(BTN_LEFT, true, pendingDownTimeMs)
+        }
+    }
+
+    private fun cancelPendingSingleDown() {
+        if (pendingSingleDown) {
+            pendingSingleDown = false
+            uiHandler.removeCallbacks(commitSingleDownRunnable)
+        }
+    }
+
+    init {
+        holder.addCallback(this)
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    private fun computeOptimalDisplayScale(): Float {
+        // Lenovo Idea Tab (~240-280 dpi): 1.5x or 2.0x integer/logical scaling keeps GTK 3 crisp
+        val density = resources.displayMetrics.density
+        return when {
+            density >= 2.25f -> 2.0f
+            density >= 1.4f -> 1.5f
+            else -> 1.0f
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val frame = holder.surfaceFrame
+        GimpNativeBridge.nativeOnSurfaceCreated(holder.surface, frame.width(), frame.height(), displayScale)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        GimpNativeBridge.nativeOnSurfaceChanged(holder.surface, width, height, displayScale)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        GimpNativeBridge.nativeOnSurfaceDestroyed()
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_DONE
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (!text.isNullOrEmpty()) {
+                    GimpNativeBridge.nativeCommitText(text.toString())
+                }
+                return true
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                val now = SystemClock.uptimeMillis().toInt()
+                repeat(beforeLength.coerceAtMost(16)) {
+                    GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, true, 0, 0, now)
+                    GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, false, 0, 0, now)
+                }
+                return true
+            }
+        }
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val toolType = event.getToolType(0)
+        val timeMs = event.eventTime.toInt()
+        val x = event.x / displayScale
+        val y = event.y / displayScale
+
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            lastStylusEventTimeMs = SystemClock.uptimeMillis()
+            val isEraser = (toolType == MotionEvent.TOOL_TYPE_ERASER)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER -> {
+                    stylusInProximity = true
+                    GimpNativeBridge.nativeStylusProximityIn(isEraser, x, y, timeMs)
+                    syncStylusButtons(event.buttonState, timeMs)
+                }
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    if (!stylusInProximity) {
+                        stylusInProximity = true
+                        GimpNativeBridge.nativeStylusProximityIn(isEraser, x, y, timeMs)
+                    }
+                    val (tx, ty) = extractTiltDegrees(event, 0)
+                    GimpNativeBridge.nativeStylusMotion(x, y, 0f, tx, ty, timeMs)
+                    syncStylusButtons(event.buttonState, timeMs)
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    if (!stylusIsDown) {
+                        stylusInProximity = false
+                        GimpNativeBridge.nativeStylusProximityOut(timeMs)
+                    }
+                }
+            }
+            return true
+        }
+
+        if (toolType == MotionEvent.TOOL_TYPE_MOUSE) {
+            GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+            return true
+        }
+
+        return super.onHoverEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val timeMs = event.eventTime.toInt()
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            GimpNativeBridge.nativePointerMotion(event.x / displayScale, event.y / displayScale, timeMs)
+            GimpNativeBridge.nativePointerScroll(-hScroll * 15f, -vScroll * 15f, timeMs)
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val timeMs = event.eventTime.toInt()
+        val toolType0 = event.getToolType(0)
+
+        // 1. Active Stylus (Lenovo Tab Pen / USI / MPP)
+        if (toolType0 == MotionEvent.TOOL_TYPE_STYLUS || toolType0 == MotionEvent.TOOL_TYPE_ERASER) {
+            handleStylusEvent(event, toolType0 == MotionEvent.TOOL_TYPE_ERASER)
+            return true
+        }
+
+        // 2. Hardware Mouse / Trackpad (Lenovo Keyboard Cover)
+        if (toolType0 == MotionEvent.TOOL_TYPE_MOUSE) {
+            handleMouseTouchEvent(event)
+            return true
+        }
+
+        // 3. Hardware Palm Rejection: suppress stray touches while pen is active or just lifted
+        val now = SystemClock.uptimeMillis()
+        if (stylusInProximity || stylusIsDown || (now - lastStylusEventTimeMs) < PALM_COOLDOWN_MS) {
+            cancelPendingSingleDown()
+            if (singleTouchPointerActive) {
+                GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+                singleTouchPointerActive = false
+            }
+            return true
+        }
+
+        // 4. Multi-touch tablet gestures (2-finger pan/zoom, 2/3-finger tap undo/redo)
+        val count = event.pointerCount
+        if (count >= 2 || multiTouchActive) {
+            cancelPendingSingleDown()
+            handleMultiTouchGesture(event)
+            return true
+        }
+
+        // 5. Single-finger touch (65ms defer prevents stray dots before a 2nd finger lands)
+        val x = event.x / displayScale
+        val y = event.y / displayScale
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                requestFocus()
+                cancelPendingSingleDown()
+                pendingSingleDown = true
+                pendingDownLogicalX = x
+                pendingDownLogicalY = y
+                pendingDownRawX = event.x
+                pendingDownRawY = event.y
+                pendingDownTimeMs = timeMs
+                if (!stylusOnlyMode) {
+                    uiHandler.postDelayed(commitSingleDownRunnable, FINGER_DISAMBIG_DELAY_MS)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pendingSingleDown) {
+                    val movedPx = hypot(event.x - pendingDownRawX, event.y - pendingDownRawY)
+                    if (stylusOnlyMode) {
+                        // In Stylus-Only mode, cancel finger drags so resting/dragging a finger never paints
+                        if (movedPx > FINGER_DRAG_SLOP_PX) {
+                            cancelPendingSingleDown()
+                        }
+                    } else if (movedPx > FINGER_DRAG_SLOP_PX) {
+                        // Clear single-finger drag: commit immediately and track motion
+                        cancelPendingSingleDown()
+                        singleTouchPointerActive = true
+                        GimpNativeBridge.nativePointerMotion(pendingDownLogicalX, pendingDownLogicalY, pendingDownTimeMs)
+                        GimpNativeBridge.nativePointerButton(BTN_LEFT, true, pendingDownTimeMs)
+                        GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+                    }
+                } else if (singleTouchPointerActive && !stylusOnlyMode) {
+                    GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (pendingSingleDown) {
+                    // Snappy single-finger tap on buttons/menus/tools (even in Stylus-Only mode!)
+                    cancelPendingSingleDown()
+                    GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+                    GimpNativeBridge.nativePointerButton(BTN_LEFT, true, timeMs)
+                    GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs + 1)
+                } else if (singleTouchPointerActive) {
+                    GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+                    GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+                    singleTouchPointerActive = false
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                cancelPendingSingleDown()
+                if (singleTouchPointerActive) {
+                    GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+                    singleTouchPointerActive = false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun handleStylusEvent(event: MotionEvent, isEraser: Boolean) {
+        val timeMs = event.eventTime.toInt()
+        lastStylusEventTimeMs = SystemClock.uptimeMillis()
+
+        // Cancel any in-flight finger touch cleanly
+        cancelPendingSingleDown()
+        if (singleTouchPointerActive) {
+            GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+            singleTouchPointerActive = false
+        }
+
+        val x = event.x / displayScale
+        val y = event.y / displayScale
+        val pressure = event.pressure.coerceIn(0.01f, 1.0f)
+        val (tx, ty) = extractTiltDegrees(event, 0)
+
+        syncStylusButtons(event.buttonState, timeMs)
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                requestFocus()
+                if (!stylusInProximity) {
+                    stylusInProximity = true
+                    GimpNativeBridge.nativeStylusProximityIn(isEraser, x, y, timeMs)
+                }
+                stylusIsDown = true
+                GimpNativeBridge.nativeStylusDown(x, y, pressure, tx, ty, timeMs)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Deliver historical batched samples for buttery-smooth high-refresh stylus strokes!
+                val historySize = event.historySize
+                for (h in 0 until historySize) {
+                    val hx = event.getHistoricalX(0, h) / displayScale
+                    val hy = event.getHistoricalY(0, h) / displayScale
+                    val hp = event.getHistoricalPressure(0, h).coerceIn(0.01f, 1.0f)
+                    val ht = event.getHistoricalEventTime(h).toInt()
+                    GimpNativeBridge.nativeStylusMotion(hx, hy, hp, tx, ty, ht)
+                }
+                GimpNativeBridge.nativeStylusMotion(x, y, pressure, tx, ty, timeMs)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                GimpNativeBridge.nativeStylusMotion(x, y, 0f, tx, ty, timeMs)
+                GimpNativeBridge.nativeStylusUp(timeMs)
+                stylusIsDown = false
+            }
+        }
+    }
+
+    private fun syncStylusButtons(buttonState: Int, timeMs: Int) {
+        val primaryNow = (buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        val primaryPrev = (lastStylusButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        if (primaryNow != primaryPrev) {
+            GimpNativeBridge.nativeStylusButton(BTN_STYLUS, primaryNow, timeMs)
+        }
+        val secondaryNow = (buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
+        val secondaryPrev = (lastStylusButtons and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
+        if (secondaryNow != secondaryPrev) {
+            GimpNativeBridge.nativeStylusButton(BTN_STYLUS2, secondaryNow, timeMs)
+        }
+        lastStylusButtons = buttonState
+    }
+
+    private fun extractTiltDegrees(event: MotionEvent, pointerIndex: Int): Pair<Float, Float> {
+        val tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex).toDouble()
+        val orientRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex).toDouble()
+        val tiltDeg = Math.toDegrees(tiltRad)
+        val tiltX = (sin(orientRad) * tiltDeg).toFloat().coerceIn(-90f, 90f)
+        val tiltY = (-cos(orientRad) * tiltDeg).toFloat().coerceIn(-90f, 90f)
+        return Pair(tiltX, tiltY)
+    }
+
+    private fun handleMouseTouchEvent(event: MotionEvent) {
+        val timeMs = event.eventTime.toInt()
+        val x = event.x / displayScale
+        val y = event.y / displayScale
+        GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                requestFocus()
+                val btn = when {
+                    (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> BTN_RIGHT
+                    (event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> BTN_MIDDLE
+                    else -> BTN_LEFT
+                }
+                GimpNativeBridge.nativePointerButton(btn, true, timeMs)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+                GimpNativeBridge.nativePointerButton(BTN_RIGHT, false, timeMs)
+                GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+            }
+        }
+    }
+
+    private fun handleMultiTouchGesture(event: MotionEvent) {
+        val action = event.actionMasked
+        val timeMs = event.eventTime.toInt()
+        val count = event.pointerCount
+
+        // Release any active single-finger button immediately on 2nd finger down
+        if (singleTouchPointerActive) {
+            GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
+            singleTouchPointerActive = false
+        }
+
+        if (!multiTouchActive && count >= 2) {
+            multiTouchActive = true
+            maxFingerCount = count
+            gestureStartTimeMs = SystemClock.uptimeMillis()
+            gestureMoved = false
+            middlePanPressed = false
+            zoomAccumulator = 0f
+
+            val midX = (event.getX(0) + event.getX(1)) * 0.5f
+            val midY = (event.getY(0) + event.getY(1)) * 0.5f
+            gestureStartMidX = midX
+            gestureStartMidY = midY
+            prevMidX = midX
+            prevMidY = midY
+            prevSpan = hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+            return
+        }
+
+        if (count > maxFingerCount) {
+            maxFingerCount = count
+        }
+
+        when (action) {
+            MotionEvent.ACTION_MOVE -> {
+                if (count >= 2) {
+                    val midX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val midY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val span = hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+
+                    val totalMove = hypot(midX - gestureStartMidX, midY - gestureStartMidY)
+                    val spanDelta = span - prevSpan
+
+                    if (!gestureMoved && (totalMove > TAP_MAX_SLOP_PX || abs(spanDelta) > 24f)) {
+                        gestureMoved = true
+                    }
+
+                    if (gestureMoved) {
+                        val logicalX = midX / displayScale
+                        val logicalY = midY / displayScale
+
+                        // Pinch-to-zoom -> Ctrl + vertical scroll at midpoint
+                        zoomAccumulator += spanDelta
+                        if (abs(zoomAccumulator) > 42f) {
+                            if (middlePanPressed) {
+                                GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+                                middlePanPressed = false
+                            }
+                            GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
+                            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, true, KeyEvent.META_CTRL_ON, 0, timeMs)
+                            val scrollStep = if (zoomAccumulator > 0f) -15f else 15f
+                            GimpNativeBridge.nativePointerScroll(0f, scrollStep, timeMs)
+                            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, false, 0, 0, timeMs)
+                            zoomAccumulator = 0f
+                        } else {
+                            // Two-finger pan -> Middle-mouse drag on GIMP canvas
+                            if (!middlePanPressed) {
+                                GimpNativeBridge.nativePointerMotion(prevMidX / displayScale, prevMidY / displayScale, timeMs)
+                                GimpNativeBridge.nativePointerButton(BTN_MIDDLE, true, timeMs)
+                                middlePanPressed = true
+                            }
+                            GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
+                        }
+                    }
+
+                    prevMidX = midX
+                    prevMidY = midY
+                    prevSpan = span
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (count <= 2 && middlePanPressed) {
+                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+                    middlePanPressed = false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (middlePanPressed) {
+                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+                    middlePanPressed = false
+                }
+                val duration = SystemClock.uptimeMillis() - gestureStartTimeMs
+                if (!gestureMoved && duration <= TAP_MAX_DURATION_MS) {
+                    when (maxFingerCount) {
+                        2 -> GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
+                        3 -> GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
+                    }
+                }
+                multiTouchActive = false
+                maxFingerCount = 0
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.onKeyDown(keyCode, event)
+        }
+        GimpNativeBridge.nativeKeyEvent(
+            keyCode,
+            true,
+            event.metaState,
+            event.unicodeChar,
+            event.eventTime.toInt()
+        )
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.onKeyUp(keyCode, event)
+        }
+        GimpNativeBridge.nativeKeyEvent(
+            keyCode,
+            false,
+            event.metaState,
+            event.unicodeChar,
+            event.eventTime.toInt()
+        )
+        return true
+    }
+}
