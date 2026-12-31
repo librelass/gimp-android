@@ -1670,7 +1670,7 @@ std::string WaylandCompositor::getStatusSummary() const {
     }
     return "Wayland compositor ready (waiting for GIMP binary in jniLibs)";
 #else
-    return "GLES 3.2 stylus test canvas active (Milestone 1 bootstrap — draw with Lenovo Pen!)";
+    return "GLES 3.2 stylus test canvas active (Milestone 1 bootstrap, draw with Lenovo Pen!)";
 #endif
 }
 
