@@ -8,11 +8,9 @@ A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablet
 
 Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 3.2.8**, **GTK 3 (Wayland)**, **GEGL**, **babl**, **MyPaint brushes**, **Adwaita symbolic icons**, **Script-Fu**, **G'MIC** (442 filters via `libgmic`), **Resynthesizer 3.0.2** (Heal Selection, Uncrop, Map Style, Render Texture), **Fourier** (FFT Forward/Inverse via `libfftw3`), and **73 native `arm64-v8a` plug-ins** inside one ~41 MB Android app, backed by an in-app native Wayland compositor and OpenGL ES 3.2 renderer.
 
-## Screenshots (Lenovo Idea Tab, Android 16)
+## Screenshot (Lenovo Idea Tab, Android 16)
 
-| GIMP 3.2.8 Running Natively on Android 16 | Paintbrush with Active Stylus Pressure |
-| :---: | :---: |
-| ![GIMP 3.2.8 Welcome on Android 16 tablet](docs/screenshots/gimp-3.2.8-welcome-tablet.png) | ![GIMP 3.2.8 canvas with Lenovo Pen pressure stroke](docs/screenshots/gimp-3.2.8-canvas-stylus.png) |
+![GIMP 3.2.8 running natively on an Android 16 tablet](docs/screenshots/gimp-3.2.8-android-tablet.png)
 
 ## Features
 
