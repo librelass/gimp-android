@@ -1,13 +1,16 @@
 package org.gimp.android
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.util.AttributeSet
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.inputmethod.BaseInputConnection
@@ -63,6 +66,10 @@ class GimpSurfaceView @JvmOverloads constructor(
     private var surfaceReady = false
     private var lastStylusX = 0f
     private var lastStylusY = 0f
+
+    // Reusable zero-GC buffers for batched high-frequency stylus motion delivery
+    private var stylusBatchFloats = FloatArray(64 * 5)
+    private var stylusBatchTimes = IntArray(64)
 
     fun applyPrefs(prefs: GimpTabletPrefs) {
         stylusOnlyMode = prefs.stylusOnlyMode
@@ -146,14 +153,35 @@ class GimpSurfaceView @JvmOverloads constructor(
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Deliver active stylus events immediately without Android's ~11-16ms VSync input batching
+            requestUnbufferedDispatch(InputDevice.SOURCE_STYLUS)
+        }
+    }
+
+    private fun applyDisplayRefreshRate(surface: Surface) {
+        val hz = display?.refreshRate?.takeIf { it >= 30f && it <= 240f } ?: 60f
+        GimpNativeBridge.nativeSetRefreshRate(hz)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
+        applyDisplayRefreshRate(holder.surface)
         val frame = holder.surfaceFrame
         GimpNativeBridge.nativeOnSurfaceCreated(holder.surface, frame.width(), frame.height(), displayScale)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         surfaceReady = true
+        applyDisplayRefreshRate(holder.surface)
         GimpNativeBridge.nativeOnSurfaceChanged(holder.surface, width, height, displayScale)
     }
 
@@ -372,6 +400,7 @@ class GimpSurfaceView @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 requestFocus()
+                requestUnbufferedDispatch(event)
                 if (!stylusInProximity) {
                     stylusInProximity = true
                     GimpNativeBridge.nativeStylusProximityIn(isEraser, x, y, timeMs)
@@ -380,17 +409,36 @@ class GimpSurfaceView @JvmOverloads constructor(
                 GimpNativeBridge.nativeStylusDown(x, y, pressure, tx, ty, timeMs)
             }
             MotionEvent.ACTION_MOVE -> {
-                // Deliver historical batched samples with per-sample tilt/pressure for silky stylus strokes
+                // Deliver all historical + current stylus samples in ONE JNI call & ONE wakeup
                 val historySize = event.historySize
-                for (h in 0 until historySize) {
-                    val hx = event.getHistoricalX(0, h) / displayScale
-                    val hy = event.getHistoricalY(0, h) / displayScale
-                    val hp = event.getHistoricalPressure(0, h).coerceIn(0.01f, 1.0f)
-                    val ht = event.getHistoricalEventTime(h).toInt()
-                    val (htx, hty) = extractHistoricalTiltDegrees(event, 0, h)
-                    GimpNativeBridge.nativeStylusMotion(hx, hy, hp, htx, hty, ht)
+                val total = historySize + 1
+                if (total == 1) {
+                    GimpNativeBridge.nativeStylusMotion(x, y, pressure, tx, ty, timeMs)
+                } else {
+                    if (total > stylusBatchTimes.size) {
+                        stylusBatchFloats = FloatArray(total * 5)
+                        stylusBatchTimes = IntArray(total)
+                    }
+                    val invScale = 1f / displayScale
+                    for (h in 0 until historySize) {
+                        val base = h * 5
+                        val (htx, hty) = extractHistoricalTiltDegrees(event, 0, h)
+                        stylusBatchFloats[base] = event.getHistoricalX(0, h) * invScale
+                        stylusBatchFloats[base + 1] = event.getHistoricalY(0, h) * invScale
+                        stylusBatchFloats[base + 2] = event.getHistoricalPressure(0, h).coerceIn(0.01f, 1.0f)
+                        stylusBatchFloats[base + 3] = htx
+                        stylusBatchFloats[base + 4] = hty
+                        stylusBatchTimes[h] = event.getHistoricalEventTime(h).toInt()
+                    }
+                    val curBase = historySize * 5
+                    stylusBatchFloats[curBase] = x
+                    stylusBatchFloats[curBase + 1] = y
+                    stylusBatchFloats[curBase + 2] = pressure
+                    stylusBatchFloats[curBase + 3] = tx
+                    stylusBatchFloats[curBase + 4] = ty
+                    stylusBatchTimes[historySize] = timeMs
+                    GimpNativeBridge.nativeStylusMotionBatch(stylusBatchFloats, stylusBatchTimes, total)
                 }
-                GimpNativeBridge.nativeStylusMotion(x, y, pressure, tx, ty, timeMs)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 GimpNativeBridge.nativeStylusMotion(x, y, 0f, tx, ty, timeMs)
@@ -514,6 +562,7 @@ class GimpSurfaceView @JvmOverloads constructor(
         }
 
         if (!multiTouchActive && count >= 2) {
+            requestUnbufferedDispatch(event)
             multiTouchActive = true
             maxFingerCount = count
             gestureStartTimeMs = SystemClock.uptimeMillis()

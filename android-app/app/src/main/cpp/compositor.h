@@ -83,6 +83,9 @@ public:
     void requestSaveAndPause();
 
     void enqueueInput(InputEvent ev);
+    void enqueueInputBatch(std::vector<InputEvent> &&events);
+    void setRefreshRateHz(float hz);
+    int refreshRateMhz() const { return refreshRateMhz_.load(); }
     bool popOutgoingClipboardText(std::string &outText);
     std::shared_ptr<ClipboardOutbox> clipboardOutbox() const { return clipboardOutbox_; }
     std::string getStatusSummary() const;
@@ -106,6 +109,7 @@ private:
     std::atomic<bool> waylandActive_{false};
     std::atomic<bool> hasWaylandClients_{false};
     std::atomic<bool> hasWaylandFrame_{false};
+    std::atomic<int> refreshRateMhz_{60000};
 
     // Wayland startup readiness handshake (ensures socket w0 is bound before launching GIMP)
     std::mutex wlReadyMutex_;

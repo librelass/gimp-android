@@ -60,6 +60,7 @@ void buildGimpEnvironment(const LaunchConfig &cfg, std::vector<std::string> &env
     addEnv("XLOCALEDIR", cfg.prefixDir + "/share/X11/locale");
     addEnv("GIO_MODULE_DIR", cfg.prefixDir + "/lib/gio/modules");
     addEnv("BABL_PATH", cfg.nativeLibDir);
+    addEnv("BABL_TOLERANCE", "0.0002");
     addEnv("GEGL_PATH", cfg.nativeLibDir);
     addEnv("GEGL_USE_OPENCL", "no");
 
@@ -133,7 +134,6 @@ bool ProcessLauncher::launch(const LaunchConfig &cfg, const std::string &openFil
     if (launchedBinaryName_ == "libgimp_main.so") {
         argStorage.push_back("--new-instance");
         argStorage.push_back("--no-splash");
-        argStorage.push_back("--verbose");
         if (!openFilePath.empty()) {
             argStorage.push_back(openFilePath);
         }

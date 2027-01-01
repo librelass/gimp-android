@@ -1,10 +1,12 @@
 #include "compositor.h"
 #include "gimp_log.h"
 
+#include <algorithm>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace gimp_android;
 
@@ -47,6 +49,12 @@ Java_org_gimp_android_GimpNativeBridge_nativeShutdown(JNIEnv *, jobject) {
         gCompositor->shutdown();
         gCompositor.reset();
     }
+}
+
+JNIEXPORT void JNICALL
+Java_org_gimp_android_GimpNativeBridge_nativeSetRefreshRate(JNIEnv *, jobject, jfloat refreshHz) {
+    if (!gCompositor) gCompositor = std::make_unique<WaylandCompositor>();
+    gCompositor->setRefreshRateHz(refreshHz);
 }
 
 JNIEXPORT void JNICALL
@@ -200,6 +208,37 @@ Java_org_gimp_android_GimpNativeBridge_nativeStylusMotion(
     ev.x = x; ev.y = y; ev.pressure = pressure; ev.tiltX = tiltX; ev.tiltY = tiltY;
     ev.timeMs = static_cast<uint32_t>(timeMs);
     gCompositor->enqueueInput(std::move(ev));
+}
+
+JNIEXPORT void JNICALL
+Java_org_gimp_android_GimpNativeBridge_nativeStylusMotionBatch(
+    JNIEnv *env, jobject, jfloatArray packedSamples, jintArray timesMs, jint count) {
+    if (!gCompositor || !packedSamples || !timesMs || count <= 0) return;
+    const jsize fLen = env->GetArrayLength(packedSamples);
+    const jsize tLen = env->GetArrayLength(timesMs);
+    const jint n = std::min(count, std::min(fLen / 5, tLen));
+    if (n <= 0) return;
+
+    jfloat *fPtr = env->GetFloatArrayElements(packedSamples, nullptr);
+    jint *tPtr = env->GetIntArrayElements(timesMs, nullptr);
+    if (fPtr && tPtr) {
+        std::vector<InputEvent> batch;
+        batch.reserve(static_cast<size_t>(n));
+        for (jint i = 0; i < n; ++i) {
+            const jint base = i * 5;
+            InputEvent ev{InputEvent::Type::StylusMotion};
+            ev.x = fPtr[base];
+            ev.y = fPtr[base + 1];
+            ev.pressure = fPtr[base + 2];
+            ev.tiltX = fPtr[base + 3];
+            ev.tiltY = fPtr[base + 4];
+            ev.timeMs = static_cast<uint32_t>(tPtr[i]);
+            batch.push_back(std::move(ev));
+        }
+        gCompositor->enqueueInputBatch(std::move(batch));
+    }
+    if (fPtr) env->ReleaseFloatArrayElements(packedSamples, fPtr, JNI_ABORT);
+    if (tPtr) env->ReleaseIntArrayElements(timesMs, tPtr, JNI_ABORT);
 }
 
 JNIEXPORT void JNICALL

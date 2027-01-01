@@ -1,5 +1,6 @@
 package org.gimp.android
 
+import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
 import java.io.BufferedInputStream
@@ -369,14 +370,27 @@ object GimpAssetExtractor {
         val mypaintDir = File(prefixDir, "share/mypaint-data/2.0/brushes").absolutePath
         val pluginPathValue = "$nativeLibDir:$scmPluginDir"
 
-        // Verified GIMP 3.2.8 gimprc keys tuned for Lenovo Idea Tab (6 GB RAM, Android 16)
+        // Auto-tune GIMP GEGL threads & tile cache to actual tablet CPU/RAM
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        val totalRamMb = if (am != null) {
+            am.getMemoryInfo(memInfo)
+            (memInfo.totalMem / (1024L * 1024L)).toInt()
+        } else {
+            6144
+        }
+        val tileCacheMb = (totalRamMb / 3).coerceIn(768, 2560)
+        val workerThreads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+
+        // Verified GIMP 3.2.8 gimprc keys tuned for Android 10-16 tablets
         val gimprc = File(gimpConfigDir, "gimprc")
         if (!gimprc.exists()) {
             gimprc.writeText(
                 """
-                # GIMP 3.2.8 Android 16 Tablet Configuration
+                # GIMP 3.2.8 Android Tablet Configuration
                 (temp-path "${tmpDir.absolutePath}")
                 (swap-path "${cacheDir.absolutePath}")
+                (swap-compression "fast")
                 (plug-in-path "$pluginPathValue")
                 (interpreter-path "$interpDir")
                 (module-path "${nativeLibDir}")
@@ -387,15 +401,16 @@ object GimpAssetExtractor {
                 (prefer-dark-theme yes)
                 (icon-theme "Default")
                 (undo-levels 25)
-                (tile-cache-size 1536M)
-                (num-processors 4)
+                (tile-cache-size ${tileCacheMb}M)
+                (num-processors ${workerThreads})
+                (marching-ants-speed 250)
                 (use-opencl no)
                 (check-updates no)
                 """.trimIndent()
             )
         } else {
             // Android 11-16 randomizes the /data/app/~~HASH==/ folder on every APK update,
-            // so always keep plug-in-path, interpreter-path, and module-path synced.
+            // so always keep plug-in-path, interpreter-path, module-path, and fast swap synced.
             var text = gimprc.readText()
             val pluginRegex = Regex("""\(plug-in-path\s+"[^"]*"\)""")
             val interpRegex = Regex("""\(interpreter-path\s+"[^"]*"\)""")
@@ -417,6 +432,9 @@ object GimpAssetExtractor {
                 moduleRegex.replace(text, Regex.escapeReplacement(newModuleLine))
             } else {
                 "$text\n$newModuleLine"
+            }
+            if (!text.contains("(swap-compression ")) {
+                text = "$text\n(swap-compression \"fast\")"
             }
             gimprc.writeText(text)
         }

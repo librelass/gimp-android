@@ -11,7 +11,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
 | ![GIMP 3.2.8 Welcome on Android 16 tablet](docs/screenshots/gimp-3.2.8-welcome-tablet.png) | ![GIMP 3.2.8 canvas with Lenovo Pen pressure stroke](docs/screenshots/gimp-3.2.8-canvas-stylus.png) |
 
 ## Features
-- **Full genuine GIMP 3.2.8** in a single standalone `.apk` (~41 MB) with **partial-damage GPU uploads** for low-latency brush strokes and a tablet-optimized default workspace layout.
+- **Full genuine GIMP 3.2.8** in a single standalone `.apk` (~41 MB) with **zero-copy persistent pixel backing**, direct `GL_UNPACK_ROW_LENGTH` partial GPU uploads, `eglSwapBuffersWithDamage`, native **90 Hz / 120 Hz** display pacing, auto-tuned GEGL threads & tile cache, and a tablet-optimized default workspace layout.
 - **Built-in creative add-ons & 70+ native GIMP plug-ins:**
   - **G'MIC (`Filters -> G'MIC...`):** Native GTK 3 interface powered by genuine upstream `libgmic` with 442 filters, live split preview, search, dynamic sliders/controls, and custom G'MIC command bar.
   - **Resynthesizer (`Filters -> Enhance -> Heal Selection...`, `Uncrop`, `Map Style`, `Render Texture`, `Heal Transparency`):** Full GIMP 3 Resynthesizer C engine + all 7 official Script-Fu plug-ins.
@@ -19,7 +19,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
   - **Script-Fu:** Built-in GIMP 3 Scheme interpreter + 42 classic GIMP Script-Fu filters.
   - **Expanded GIMP 3 filter & animation suite:** Lighting Effects, Map Object, Warp, Curve Bend, Page Curl, GIMPressionist, GFig, Fractal Explorer, IFS Compose, Flame, Retinex, Gradient Flare, Animation Optimize/Play, and EXIF/IPTC/XMP Metadata Viewer & Editor.
 - **In-app Tablet Settings (`☰ -> Settings`):** Live UI scale (`Auto`, `1.0x`-`2.0x`), persisted Stylus-Only mode, tunable palm rejection cooldown (`150 ms`-`1000 ms`), configurable Lenovo Pen barrel button actions (Native Wayland, Pan Canvas, Context Menu, Color Picker, Undo, Eraser), gesture toggles, Landscape/Auto/Portrait orientation control, Keep Screen Awake, and workspace/plug-in recovery tools.
-- **Active stylus & mouse support (Lenovo Pen / USI / MPP):** pressure sensitivity, historical per-sample tilt X/Y, real Wayland hover cursor, eraser end, configurable barrel button, and hardware palm rejection over native Wayland `zwp_tablet_v2`.
+- **Active stylus & mouse support (Lenovo Pen / USI / MPP):** unbuffered low-latency Android stylus dispatch, batched historical per-sample pressure & tilt X/Y, real Wayland hover cursor, eraser end, configurable barrel button, and hardware palm rejection over native Wayland `zwp_tablet_v2`.
 - **Krita-style tablet touch gestures:**
   - **2-finger pinch:** smooth canvas zoom
   - **2-finger drag:** canvas pan
@@ -47,7 +47,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
 ## Architecture
 - **`android-app/app/src/main/cpp/` (`libgimp_compositor.so`):**
   - Private in-app `libwayland-server` compositor implementing `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_output`, `wl_seat`, `wl_data_device_manager`, `xdg_wm_base` (toplevels, clamped floating dialogs, popups, grabs), and `zwp_tablet_manager_v2`.
-  - Hardware-accelerated EGL / OpenGL ES 3.2 renderer with GPU BGRA swizzling.
+  - Hardware-accelerated EGL / OpenGL ES 3.2 renderer with immutable `GL_RGBA8` textures, direct `GL_UNPACK_ROW_LENGTH` dirty uploads, GPU BGRA swizzling, opaque blend skipping, and `eglSwapBuffersWithDamage`.
   - Child process launcher running `libgimp_main.so` and out-of-process plug-ins (`libgimp_plugin_*.so`) from `ApplicationInfo.nativeLibraryDir` for Android 10–16 W^X / SELinux compliance.
 - **`android-app/app/src/main/java/org/gimp/android/`:**
   - `GimpActivity.kt`, `GimpSurfaceView.kt`, `GimpToolbarOverlay.kt`, `GimpTabletPrefs.kt`, `GimpSettingsDialog.kt`, `GimpSafBridge.kt`, `GimpAssetExtractor.kt`, `GimpNativeBridge.kt`.

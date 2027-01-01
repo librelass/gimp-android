@@ -20,6 +20,7 @@ object GimpNativeBridge {
     external fun nativeShutdown()
 
     // Surface / EGL rendering lifecycle
+    external fun nativeSetRefreshRate(refreshHz: Float)
     external fun nativeOnSurfaceCreated(surface: Surface, width: Int, height: Int, scale: Float)
     external fun nativeOnSurfaceChanged(surface: Surface, width: Int, height: Int, scale: Float)
     external fun nativeOnSurfaceDestroyed()
@@ -47,6 +48,7 @@ object GimpNativeBridge {
     external fun nativeStylusProximityOut(timeMs: Int)
     external fun nativeStylusDown(x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float, timeMs: Int)
     external fun nativeStylusMotion(x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float, timeMs: Int)
+    external fun nativeStylusMotionBatch(packedSamples: FloatArray, timesMs: IntArray, count: Int)
     external fun nativeStylusUp(timeMs: Int)
     external fun nativeStylusButton(button: Int, pressed: Boolean, timeMs: Int)
 

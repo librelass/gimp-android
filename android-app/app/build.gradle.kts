@@ -10,8 +10,8 @@ android {
         applicationId = "org.gimp.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 11
-        versionName = "3.2.8-android-beta5"
+        versionCode = 12
+        versionName = "3.2.8-android-beta6"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -24,8 +24,8 @@ android {
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DGIMP_SYSROOT=${project.rootDir.parentFile.absolutePath}/sysroot"
                 )
-                cppFlags += listOf("-std=c++17", "-O2")
-                cFlags += listOf("-O2")
+                cppFlags += listOf("-std=c++17", "-O3")
+                cFlags += listOf("-O3")
             }
         }
     }
