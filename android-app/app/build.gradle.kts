@@ -10,7 +10,7 @@ android {
         applicationId = "org.gimp.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10
+        versionCode = 11
         versionName = "3.2.8-android-beta5"
 
         ndk {
