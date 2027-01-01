@@ -252,12 +252,465 @@ patch_once(
     "# ANDROID_PATCH_LINK_LIBS\nif platform_android\n  linker_args += ['-lm', '-liconv']\nendif\nadd_project_link_arguments(linker_args, language: [ 'c', 'cpp' ])"
 )
 
-# 15. plug-ins/meson.build: skip script-fu when gobject-introspection (girepository.h) is absent on Android
+# 15. plug-ins/script-fu: enable Script-Fu & interpreter on Android using libgimp GEnumClass (no GIR needed)
 patch_once(
-    "plug-ins/meson.build",
-    "# ANDROID_PATCH_SCRIPTFU",
-    "  { 'name': 'script-fu', },",
-    "  # ANDROID_PATCH_SCRIPTFU (requires gobject-introspection)"
+    "plug-ins/script-fu/meson.build",
+    "or platform_android",
+    "if not meson.is_cross_build()",
+    "if not meson.is_cross_build() or platform_android"
+)
+patch_once(
+    "plug-ins/script-fu/meson.build",
+    "if not meson.is_cross_build()\n    # Ugly trick",
+    """  # Ugly trick to add executables to plugin_custom_targets list (see root meson.build)
+  plugin_custom_targets += custom_target('dummy-' + plugin_name,
+                input: plugin_exe,
+                output: 'dummy-' + plugin_name + '.dummy',
+                command: [python, '-c',
+                          'open("@OUTPUT@", "w").write("Nice. I was built before calling in-build-gimp.py\\\\n")'],
+                build_by_default: true)""",
+    """  if not meson.is_cross_build()
+    # Ugly trick to add executables to plugin_custom_targets list (see root meson.build)
+    plugin_custom_targets += custom_target('dummy-' + plugin_name,
+                  input: plugin_exe,
+                  output: 'dummy-' + plugin_name + '.dummy',
+                  command: [python, '-c',
+                            'open("@OUTPUT@", "w").write("Nice. I was built before calling in-build-gimp.py\\\\n")'],
+                  build_by_default: true)
+  endif"""
+)
+patch_once(
+    "plug-ins/script-fu/interpreter/meson.build",
+    "or platform_android",
+    "if not meson.is_cross_build()",
+    "if not meson.is_cross_build() or platform_android"
+)
+patch_once(
+    "plug-ins/script-fu/interpreter/meson.build",
+    "if not meson.is_cross_build()\n    # Ugly trick",
+    """  # Ugly trick to add executables to plugin_custom_targets list (see root meson.build)
+  plugin_custom_targets += custom_target('dummy-' + plugin_name,
+              input: plugin_exe,
+              output: 'dummy-' + plugin_name + '.dummy',
+              command: [python, '-c',
+                        'open("@OUTPUT@", "w").write("Nice. I was built before calling in-build-gimp.py\\\\n")'],
+              build_by_default: true)""",
+    """  if not meson.is_cross_build()
+    # Ugly trick to add executables to plugin_custom_targets list (see root meson.build)
+    plugin_custom_targets += custom_target('dummy-' + plugin_name,
+                input: plugin_exe,
+                output: 'dummy-' + plugin_name + '.dummy',
+                command: [python, '-c',
+                          'open("@OUTPUT@", "w").write("Nice. I was built before calling in-build-gimp.py\\\\n")'],
+                build_by_default: true)
+  endif"""
+)
+patch_once(
+    "plug-ins/script-fu/libscriptfu/scheme-wrapper.c",
+    "ANDROID_PATCH_SCRIPTFU_NO_GI",
+    "#include <girepository.h>",
+    "#ifndef __ANDROID__\n#include <girepository.h>\n#endif"
+)
+patch_once(
+    "plug-ins/script-fu/libscriptfu/scheme-wrapper.c",
+    "ts_init_enums_android",
+    """static void     ts_init_constants                                 (scheme              *sc,
+                                                                   GIRepository        *repo);
+static void     ts_init_enums                                     (scheme              *sc,
+                                                                   GIRepository        *repo,
+                                                                   const char          *namespace);""",
+    """#ifndef __ANDROID__
+static void     ts_init_constants                                 (scheme              *sc,
+                                                                   GIRepository        *repo);
+static void     ts_init_enums                                     (scheme              *sc,
+                                                                   GIRepository        *repo,
+                                                                   const char          *namespace);
+#else
+/* ANDROID_PATCH_SCRIPTFU_NO_GI */
+static void     ts_init_constants                                 (scheme              *sc,
+                                                                   gpointer             repo);
+static void     ts_init_enums_android                             (scheme              *sc);
+#endif"""
+)
+patch_once(
+    "plug-ins/script-fu/libscriptfu/scheme-wrapper.c",
+    "gimp_enums_init ();",
+    """void
+tinyscheme_init (GList    *path,
+                 gboolean  register_scripts)
+{
+  GIRepository *repo;
+  GITypelib    *typelib;
+  GError       *error = NULL;
+
+  /* init the interpreter */
+  if (! scheme_init (&sc))
+    {
+      g_warning ("Could not initialize TinyScheme!");
+      return;
+    }
+
+  scheme_set_input_port_file (&sc, stdin);
+  scheme_set_output_port_file (&sc, stdout);
+  ts_register_output_func (ts_stdout_output_func, NULL);
+
+  /* Initialize the TinyScheme extensions */
+  init_ftx (&sc);
+  script_fu_regex_init (&sc);
+
+  /* Fetch the typelib */
+  repo = g_irepository_get_default ();
+  typelib = g_irepository_require (repo, "Gimp", NULL, 0, &error);
+  if (!typelib)
+    {
+      g_warning ("%s", error->message);
+      g_clear_error (&error);
+      return;
+    }
+  typelib = g_irepository_require (repo, "GimpUi", NULL, 0, &error);
+  if (!typelib)
+    {
+      g_warning ("%s", error->message);
+      g_clear_error (&error);
+      return;
+    }
+
+  /* register in the interpreter the gimp functions and types. */
+  ts_init_constants (&sc, repo);""",
+    """void
+tinyscheme_init (GList    *path,
+                 gboolean  register_scripts)
+{
+#ifndef __ANDROID__
+  GIRepository *repo;
+  GITypelib    *typelib;
+  GError       *error = NULL;
+#endif
+
+  /* init the interpreter */
+  if (! scheme_init (&sc))
+    {
+      g_warning ("Could not initialize TinyScheme!");
+      return;
+    }
+
+  scheme_set_input_port_file (&sc, stdin);
+  scheme_set_output_port_file (&sc, stdout);
+  ts_register_output_func (ts_stdout_output_func, NULL);
+
+  /* Initialize the TinyScheme extensions */
+  init_ftx (&sc);
+  script_fu_regex_init (&sc);
+
+#ifndef __ANDROID__
+  /* Fetch the typelib */
+  repo = g_irepository_get_default ();
+  typelib = g_irepository_require (repo, "Gimp", NULL, 0, &error);
+  if (!typelib)
+    {
+      g_warning ("%s", error->message);
+      g_clear_error (&error);
+      return;
+    }
+  typelib = g_irepository_require (repo, "GimpUi", NULL, 0, &error);
+  if (!typelib)
+    {
+      g_warning ("%s", error->message);
+      g_clear_error (&error);
+      return;
+    }
+
+  /* register in the interpreter the gimp functions and types. */
+  ts_init_constants (&sc, repo);
+#else
+  gimp_enums_init ();
+  ts_init_constants (&sc, NULL);
+#endif"""
+)
+patch_once(
+    "plug-ins/script-fu/libscriptfu/scheme-wrapper.c",
+    "ts_init_enums_android (sc);",
+    """static void
+ts_init_constants (scheme       *sc,
+                   GIRepository *repo)
+{
+  ts_define_constant_string (sc, "gimp-directory",         gimp_directory ());
+  ts_define_constant_string (sc, "gimp-data-directory",    gimp_data_directory ());
+  ts_define_constant_string (sc, "gimp-plug-in-directory", gimp_plug_in_directory ());
+  ts_define_constant_string (sc, "gimp-locale-directory",  gimp_locale_directory ());
+  ts_define_constant_string (sc, "gimp-sysconf-directory", gimp_sysconf_directory ());
+
+  {
+    gchar *path;
+
+    path = script_fu_sys_init_directory ();
+    ts_define_constant_string (sc, "script-fu-sys-init-directory", path);
+    g_free (path);
+    path = script_fu_user_init_directory ();
+    ts_define_constant_string (sc, "script-fu-user-init-directory", path);
+    g_free (path);
+  }
+
+  ts_init_enums (sc, repo, "Gimp");
+  ts_init_enums (sc, repo, "GimpUi");
+  ts_init_enums (sc, repo, "Gegl");""",
+    """static void
+ts_init_constants (scheme       *sc,
+#ifndef __ANDROID__
+                   GIRepository *repo)
+#else
+                   gpointer      repo)
+#endif
+{
+  ts_define_constant_string (sc, "gimp-directory",         gimp_directory ());
+  ts_define_constant_string (sc, "gimp-data-directory",    gimp_data_directory ());
+  ts_define_constant_string (sc, "gimp-plug-in-directory", gimp_plug_in_directory ());
+  ts_define_constant_string (sc, "gimp-locale-directory",  gimp_locale_directory ());
+  ts_define_constant_string (sc, "gimp-sysconf-directory", gimp_sysconf_directory ());
+
+  {
+    gchar *path;
+
+    path = script_fu_sys_init_directory ();
+    ts_define_constant_string (sc, "script-fu-sys-init-directory", path);
+    g_free (path);
+    path = script_fu_user_init_directory ();
+    ts_define_constant_string (sc, "script-fu-user-init-directory", path);
+    g_free (path);
+  }
+
+#ifndef __ANDROID__
+  ts_init_enums (sc, repo, "Gimp");
+  ts_init_enums (sc, repo, "GimpUi");
+  ts_init_enums (sc, repo, "Gegl");
+#else
+  (void) repo;
+  ts_init_enums_android (sc);
+#endif"""
+)
+patch_once(
+    "plug-ins/script-fu/libscriptfu/scheme-wrapper.c",
+    "ts_define_enum_gtype_android",
+    """static void
+ts_init_enum (scheme     *sc,
+              GIEnumInfo *info,
+              const char *namespace)
+{
+  int n_values;
+
+  n_values = g_enum_info_get_n_values ((GIEnumInfo *) info);
+  for (int j = 0; j < n_values; j++)
+    {
+      GIValueInfo *value_info;
+      const char  *c_identifier;
+      char        *scheme_name;
+      int         int_value;
+      pointer     symbol;
+
+      value_info = g_enum_info_get_value (info, j);
+
+      /* Get name & value. Normally, we would use the actual name of the
+       * GIBaseInfo here, but that would break bw-compatibility */
+      c_identifier = g_base_info_get_attribute ((GIBaseInfo *) value_info, "c:identifier");
+      if (c_identifier == NULL)
+        {
+          g_warning ("Problem in the GIR file: enum value without \\"c:identifier\\"!");
+          g_base_info_unref ((GIBaseInfo *) value_info);
+          continue;
+        }
+
+      /* Scheme-ify the name */
+      if (g_strcmp0 (namespace, "Gimp") == 0 ||
+          g_strcmp0 (namespace, "GimpUi") == 0)
+        {
+          /* Skip the GIMP prefix for GIMP enums */
+          if (g_str_has_prefix (c_identifier, "GIMP_"))
+            c_identifier += strlen ("GIMP_");
+        }
+      else
+        {
+          /* Other namespaces: skip non-prefixed symbols, to prevent clashes */
+          if (g_ascii_strncasecmp (c_identifier, namespace, strlen (namespace)) != 0)
+            {
+              g_base_info_unref ((GIBaseInfo *) value_info);
+              continue;
+            }
+        }
+      scheme_name = g_strdelimit (g_strdup (c_identifier), "_", '-');
+      int_value = g_value_info_get_value (value_info);
+
+      /* Register the symbol */
+      symbol = sc->vptr->mk_symbol (sc, scheme_name);
+      sc->vptr->scheme_define (sc, sc->global_env, symbol,
+                               sc->vptr->mk_integer (sc, int_value));
+      sc->vptr->setimmutable (symbol);
+
+      g_free (scheme_name);
+      g_base_info_unref ((GIBaseInfo *) value_info);
+    }
+}
+
+static void
+ts_init_enums (scheme       *sc,
+               GIRepository *repo,
+               const char   *namespace)
+{
+  int i, n_infos;
+
+  n_infos = g_irepository_get_n_infos (repo, namespace);
+  for (i = 0; i < n_infos; i++)
+    {
+      GIBaseInfo *info;
+
+      info = g_irepository_get_info (repo, namespace, i);
+      if (GI_IS_ENUM_INFO (info))
+        {
+          ts_init_enum (sc, (GIEnumInfo *) info, namespace);
+        }
+
+      g_base_info_unref (info);
+    }
+}""",
+    """#ifndef __ANDROID__
+static void
+ts_init_enum (scheme     *sc,
+              GIEnumInfo *info,
+              const char *namespace)
+{
+  int n_values;
+
+  n_values = g_enum_info_get_n_values ((GIEnumInfo *) info);
+  for (int j = 0; j < n_values; j++)
+    {
+      GIValueInfo *value_info;
+      const char  *c_identifier;
+      char        *scheme_name;
+      int         int_value;
+      pointer     symbol;
+
+      value_info = g_enum_info_get_value (info, j);
+
+      /* Get name & value. Normally, we would use the actual name of the
+       * GIBaseInfo here, but that would break bw-compatibility */
+      c_identifier = g_base_info_get_attribute ((GIBaseInfo *) value_info, "c:identifier");
+      if (c_identifier == NULL)
+        {
+          g_warning ("Problem in the GIR file: enum value without \\"c:identifier\\"!");
+          g_base_info_unref ((GIBaseInfo *) value_info);
+          continue;
+        }
+
+      /* Scheme-ify the name */
+      if (g_strcmp0 (namespace, "Gimp") == 0 ||
+          g_strcmp0 (namespace, "GimpUi") == 0)
+        {
+          /* Skip the GIMP prefix for GIMP enums */
+          if (g_str_has_prefix (c_identifier, "GIMP_"))
+            c_identifier += strlen ("GIMP_");
+        }
+      else
+        {
+          /* Other namespaces: skip non-prefixed symbols, to prevent clashes */
+          if (g_ascii_strncasecmp (c_identifier, namespace, strlen (namespace)) != 0)
+            {
+              g_base_info_unref ((GIBaseInfo *) value_info);
+              continue;
+            }
+        }
+      scheme_name = g_strdelimit (g_strdup (c_identifier), "_", '-');
+      int_value = g_value_info_get_value (value_info);
+
+      /* Register the symbol */
+      symbol = sc->vptr->mk_symbol (sc, scheme_name);
+      sc->vptr->scheme_define (sc, sc->global_env, symbol,
+                               sc->vptr->mk_integer (sc, int_value));
+      sc->vptr->setimmutable (symbol);
+
+      g_free (scheme_name);
+      g_base_info_unref ((GIBaseInfo *) value_info);
+    }
+}
+
+static void
+ts_init_enums (scheme       *sc,
+               GIRepository *repo,
+               const char   *namespace)
+{
+  int i, n_infos;
+
+  n_infos = g_irepository_get_n_infos (repo, namespace);
+  for (i = 0; i < n_infos; i++)
+    {
+      GIBaseInfo *info;
+
+      info = g_irepository_get_info (repo, namespace, i);
+      if (GI_IS_ENUM_INFO (info))
+        {
+          ts_init_enum (sc, (GIEnumInfo *) info, namespace);
+        }
+
+      g_base_info_unref (info);
+    }
+}
+#else
+static void
+ts_define_enum_gtype_android (scheme   *sc,
+                              GType     gtype,
+                              gboolean  strip_gimp_prefix)
+{
+  if (G_TYPE_IS_ENUM (gtype))
+    {
+      GEnumClass *ec = g_type_class_ref (gtype);
+      for (guint j = 0; j < ec->n_values; j++)
+        {
+          const gchar *c_id = ec->values[j].value_name;
+          gchar       *scheme_name;
+          pointer      symbol;
+
+          if (! c_id || ! c_id[0])
+            continue;
+          if (strip_gimp_prefix && g_str_has_prefix (c_id, "GIMP_"))
+            c_id += 5;
+          scheme_name = g_strdelimit (g_strdup (c_id), "_", '-');
+          symbol = sc->vptr->mk_symbol (sc, scheme_name);
+          sc->vptr->scheme_define (sc, sc->global_env, symbol,
+                                   sc->vptr->mk_integer (sc, ec->values[j].value));
+          sc->vptr->setimmutable (symbol);
+          g_free (scheme_name);
+        }
+      g_type_class_unref (ec);
+    }
+}
+
+static void
+ts_init_enums_android (scheme *sc)
+{
+  gint          n_types = 0;
+  const gchar **type_names = gimp_enums_get_type_names (&n_types);
+  guint         n_children = 0;
+  GType        *children;
+
+  for (gint i = 0; i < n_types; i++)
+    {
+      GType gtype = g_type_from_name (type_names[i]);
+      if (gtype != G_TYPE_INVALID)
+        ts_define_enum_gtype_android (sc, gtype, TRUE);
+    }
+
+  children = g_type_children (G_TYPE_ENUM, &n_children);
+  for (guint i = 0; i < n_children; i++)
+    {
+      const gchar *name = g_type_name (children[i]);
+      if (! name)
+        continue;
+      if (g_str_has_prefix (name, "Gimp"))
+        ts_define_enum_gtype_android (sc, children[i], TRUE);
+      else if (g_str_has_prefix (name, "Gegl"))
+        ts_define_enum_gtype_android (sc, children[i], FALSE);
+    }
+  g_free (children);
+}
+#endif"""
 )
 
 # 16. meson.build: skip manpage docs (calls in-build-gimp.py --dump-gimprc-manpage) on Android cross-builds

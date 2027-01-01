@@ -10,8 +10,8 @@ android {
         applicationId = "org.gimp.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "3.2.8-android-beta3"
+        versionCode = 9
+        versionName = "3.2.8-android-beta4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

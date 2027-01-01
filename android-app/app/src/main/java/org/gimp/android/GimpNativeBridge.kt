@@ -32,6 +32,7 @@ object GimpNativeBridge {
 
     // Pointer / mouse input
     external fun nativePointerMotion(x: Float, y: Float, timeMs: Int)
+    external fun nativeMouseHoverMotion(x: Float, y: Float, timeMs: Int)
     external fun nativePointerButton(button: Int, pressed: Boolean, timeMs: Int)
     external fun nativePointerScroll(dx: Float, dy: Float, timeMs: Int)
 

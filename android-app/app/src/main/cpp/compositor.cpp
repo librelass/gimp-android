@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstring>
@@ -64,14 +65,44 @@ struct WlSurfaceState {
     int32_t pendingScale = 1;
     std::vector<wl_resource *> pendingFrameCallbacks;
 
+    // Damage tracking (surface coords & buffer coords) for fast partial GPU uploads
+    struct DamageRect {
+        int32_t x0 = 0;
+        int32_t y0 = 0;
+        int32_t x1 = 0;
+        int32_t y1 = 0;
+        bool empty = true;
+
+        void add(int32_t x, int32_t y, int32_t w, int32_t h) {
+            if (w <= 0 || h <= 0) return;
+            int64_t nx1 = static_cast<int64_t>(x) + static_cast<int64_t>(w);
+            int64_t ny1 = static_cast<int64_t>(y) + static_cast<int64_t>(h);
+            int32_t cx1 = nx1 > INT32_MAX ? INT32_MAX : static_cast<int32_t>(nx1);
+            int32_t cy1 = ny1 > INT32_MAX ? INT32_MAX : static_cast<int32_t>(ny1);
+            if (empty) {
+                x0 = x; y0 = y; x1 = cx1; y1 = cy1; empty = false;
+            } else {
+                x0 = std::min(x0, x);
+                y0 = std::min(y0, y);
+                x1 = std::max(x1, cx1);
+                y1 = std::max(y1, cy1);
+            }
+        }
+        void reset() { empty = true; x0 = y0 = x1 = y1 = 0; }
+    };
+
+    DamageRect pendingSurfDmg;
+    DamageRect pendingBufDmg;
+
     // Committed state
     int32_t bufferScale = 1;
     int32_t texW = 0;
     int32_t texH = 0;
     bool isOpaque = false;
     bool mapped = false;
-    bool pixelsDirty = false;
-    std::vector<uint8_t> pixels;
+    bool fullResetPending = true;
+    std::vector<uint8_t> pixels; // canonical mirror for instant restore on EGL re-attach
+    std::vector<DirtyPatch> pendingPatches;
     std::vector<wl_resource *> activeFrameCallbacks;
 
     // Role: xdg_toplevel, xdg_popup, subsurface, or cursor
@@ -192,6 +223,10 @@ struct WaylandCompositor::WaylandState {
     WlSurfaceState *pointerFocus = nullptr;
     WlSurfaceState *keyboardFocus = nullptr;
     WlSurfaceState *stylusFocus = nullptr;
+    WlSurfaceState *cursorSurface = nullptr;
+    int32_t cursorHotspotX = 0;
+    int32_t cursorHotspotY = 0;
+    bool cursorVisible = false;
     bool stylusEraserActive = false;
     bool stylusInProx = false;
     bool stylusDown = false;
@@ -226,11 +261,41 @@ struct WaylandCompositor::WaylandState {
         }
     }
 
-    void sendRenderSnapshot() {
+    void sendRenderSnapshot(bool forceFullReupload = false) {
         std::vector<RenderLayer> layers;
-        layers.reserve(surfaces.size());
+        layers.reserve(surfaces.size() + 1);
 
-        // Emit toplevels first, then dialogs, then subsurfaces, then popups on top
+        auto emitSurface = [&](WlSurfaceState *s, float ax, float ay) {
+            RenderLayer layer;
+            layer.surfaceId = s->id;
+            layer.x = ax;
+            layer.y = ay;
+            layer.logicalW = static_cast<float>(s->texW) / static_cast<float>(std::max(1, s->bufferScale));
+            layer.logicalH = static_cast<float>(s->texH) / static_cast<float>(std::max(1, s->bufferScale));
+            layer.texWidth = s->texW;
+            layer.texHeight = s->texH;
+            layer.isOpaque = s->isOpaque;
+            if (forceFullReupload && !s->pixels.empty()) {
+                layer.fullReset = true;
+                DirtyPatch full;
+                full.x = 0;
+                full.y = 0;
+                full.w = s->texW;
+                full.h = s->texH;
+                full.bgraPixels = s->pixels;
+                layer.patches.push_back(std::move(full));
+                s->pendingPatches.clear();
+                s->fullResetPending = false;
+            } else {
+                layer.fullReset = s->fullResetPending;
+                layer.patches = std::move(s->pendingPatches);
+                s->pendingPatches.clear();
+                s->fullResetPending = false;
+            }
+            layers.push_back(std::move(layer));
+        };
+
+        // Emit toplevels first, then subsurfaces, dialogs, popups, and hover cursor on top
         auto emitRole = [&](WlSurfaceState::Role role, bool dialogsOnly, bool nonDialogsOnly) {
             for (auto *s : surfaces) {
                 if (!s->mapped || s->texW <= 0 || s->texH <= 0) continue;
@@ -240,21 +305,7 @@ struct WaylandCompositor::WaylandState {
 
                 float ax = 0.f, ay = 0.f;
                 s->absolutePos(ax, ay);
-                RenderLayer layer;
-                layer.surfaceId = s->id;
-                layer.x = ax;
-                layer.y = ay;
-                layer.logicalW = static_cast<float>(s->texW) / static_cast<float>(std::max(1, s->bufferScale));
-                layer.logicalH = static_cast<float>(s->texH) / static_cast<float>(std::max(1, s->bufferScale));
-                layer.texWidth = s->texW;
-                layer.texHeight = s->texH;
-                layer.isOpaque = s->isOpaque;
-                layer.dirty = s->pixelsDirty;
-                if (s->pixelsDirty) {
-                    layer.bgraPixels = s->pixels;
-                    s->pixelsDirty = false;
-                }
-                layers.push_back(std::move(layer));
+                emitSurface(s, ax, ay);
             }
         };
 
@@ -263,6 +314,13 @@ struct WaylandCompositor::WaylandState {
         emitRole(WlSurfaceState::Role::Toplevel, true, false);
         emitRole(WlSurfaceState::Role::Popup, false, false);
         emitRole(WlSurfaceState::Role::None, false, false);
+
+        if (cursorVisible && cursorSurface && cursorSurface->mapped &&
+            cursorSurface->texW > 0 && cursorSurface->texH > 0) {
+            emitSurface(cursorSurface,
+                        pointerX - static_cast<float>(cursorHotspotX),
+                        pointerY - static_cast<float>(cursorHotspotY));
+        }
 
         owner->pushRenderSnapshot(std::move(layers), !surfaces.empty());
     }
@@ -465,6 +523,7 @@ struct WaylandCompositor::WaylandState {
         if (pointerFocus == s) pointerFocus = nullptr;
         if (keyboardFocus == s) keyboardFocus = nullptr;
         if (stylusFocus == s) stylusFocus = nullptr;
+        if (cursorSurface == s) cursorSurface = nullptr;
         for (auto *other : surfaces) {
             if (other->parent == s) other->parent = nullptr;
         }
@@ -501,6 +560,10 @@ struct WaylandCompositor::WaylandState {
                         configureToplevel(s);
                     }
                 }
+                if (ev.flag) {
+                    // New ANativeWindow attached (e.g. after returning from background or SAF picker)
+                    sendRenderSnapshot(true);
+                }
                 break;
             }
             case InputEvent::Type::FrameDoneNotify:
@@ -510,6 +573,9 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::PointerMotion: {
                 pointerX = ev.x;
                 pointerY = ev.y;
+                bool wantCursor = ev.flag; // true for hardware mouse hover, false for finger touch
+                bool cursorChanged = (cursorVisible != wantCursor);
+                cursorVisible = wantCursor;
                 float lx = 0.f, ly = 0.f;
                 auto *hit = hitTest(ev.x, ev.y, lx, ly);
                 setPointerFocus(hit, lx, ly);
@@ -521,6 +587,9 @@ struct WaylandCompositor::WaylandState {
                                 wl_pointer_send_frame(p);
                         }
                     }
+                }
+                if ((cursorVisible || cursorChanged) && cursorSurface && cursorSurface->mapped) {
+                    sendRenderSnapshot();
                 }
                 break;
             }
@@ -567,6 +636,7 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::StylusProximityIn: {
                 pointerX = ev.x;
                 pointerY = ev.y;
+                cursorVisible = true;
                 float lx = 0.f, ly = 0.f;
                 auto *hit = hitTest(ev.x, ev.y, lx, ly);
                 if (stylusFocus && (stylusFocus != hit || stylusEraserActive != ev.flag)) {
@@ -595,11 +665,15 @@ struct WaylandCompositor::WaylandState {
                         }
                     }
                 }
+                if (cursorSurface && cursorSurface->mapped) {
+                    sendRenderSnapshot();
+                }
                 break;
             }
             case InputEvent::Type::StylusMotion: {
                 pointerX = ev.x;
                 pointerY = ev.y;
+                cursorVisible = true;
                 float lx = 0.f, ly = 0.f;
                 auto *hit = stylusDown && stylusFocus ? stylusFocus : hitTest(ev.x, ev.y, lx, ly);
                 if (stylusDown && stylusFocus) {
@@ -646,6 +720,9 @@ struct WaylandCompositor::WaylandState {
                             zwp_tablet_tool_v2_send_frame(tool, ev.timeMs);
                         }
                     }
+                }
+                if (cursorSurface && cursorSurface->mapped) {
+                    sendRenderSnapshot();
                 }
                 break;
             }
@@ -713,6 +790,8 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::StylusProximityOut: {
                 stylusInProx = false;
                 stylusDown = false;
+                bool hadCursor = cursorVisible;
+                cursorVisible = false;
                 if (stylusFocus) {
                     for (auto &ts : tabletSeats) {
                         if (ts.client == stylusFocus->client) {
@@ -723,6 +802,9 @@ struct WaylandCompositor::WaylandState {
                         }
                     }
                     stylusFocus = nullptr;
+                }
+                if (hadCursor && cursorSurface && cursorSurface->mapped) {
+                    sendRenderSnapshot();
                 }
                 break;
             }
@@ -822,7 +904,10 @@ void surface_attach(wl_client *, wl_resource *res, wl_resource *buf, int32_t, in
     s->pendingBuffer = buf;
     s->hasPendingBuffer = true;
 }
-void surface_damage(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
+void surface_damage(wl_client *, wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
+    auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
+    if (s) s->pendingSurfDmg.add(x, y, w, h);
+}
 void surface_frame(wl_client *client, wl_resource *res, uint32_t cbId) {
     auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
     if (!s) return;
@@ -864,14 +949,69 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
             uint32_t fmt = wl_shm_buffer_get_format(shm);
             const auto *src = static_cast<const uint8_t *>(wl_shm_buffer_get_data(shm));
 
+            bool sizeChanged = (w != s->texW || h != s->texH ||
+                                s->pixels.size() != static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+
+            WlSurfaceState::DamageRect dmg = s->pendingBufDmg;
+            if (!s->pendingSurfDmg.empty) {
+                int32_t sc = std::max(1, s->bufferScale);
+                int64_t sx0 = static_cast<int64_t>(s->pendingSurfDmg.x0) * sc;
+                int64_t sy0 = static_cast<int64_t>(s->pendingSurfDmg.y0) * sc;
+                int64_t sx1 = static_cast<int64_t>(s->pendingSurfDmg.x1) * sc;
+                int64_t sy1 = static_cast<int64_t>(s->pendingSurfDmg.y1) * sc;
+                int32_t cx0 = static_cast<int32_t>(std::clamp<int64_t>(sx0, 0, w));
+                int32_t cy0 = static_cast<int32_t>(std::clamp<int64_t>(sy0, 0, h));
+                int32_t cx1 = static_cast<int32_t>(std::clamp<int64_t>(sx1, 0, w));
+                int32_t cy1 = static_cast<int32_t>(std::clamp<int64_t>(sy1, 0, h));
+                dmg.add(cx0, cy0, cx1 - cx0, cy1 - cy0);
+            }
+            s->pendingSurfDmg.reset();
+            s->pendingBufDmg.reset();
+
             s->texW = w;
             s->texH = h;
             s->isOpaque = (fmt == WL_SHM_FORMAT_XRGB8888);
-            s->pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-            for (int32_t row = 0; row < h; ++row) {
-                memcpy(s->pixels.data() + static_cast<size_t>(row) * w * 4u,
-                       src + static_cast<size_t>(row) * stride,
-                       static_cast<size_t>(w) * 4u);
+            if (sizeChanged) {
+                s->pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                s->fullResetPending = true;
+                s->pendingPatches.clear();
+            }
+
+            bool isFull = sizeChanged || !s->mapped || dmg.empty;
+            int32_t x0 = 0, y0 = 0, x1 = w, y1 = h;
+            if (!isFull) {
+                x0 = std::clamp(dmg.x0, 0, w);
+                y0 = std::clamp(dmg.y0, 0, h);
+                x1 = std::clamp(dmg.x1, 0, w);
+                y1 = std::clamp(dmg.y1, 0, h);
+                if (x0 == 0 && y0 == 0 && x1 == w && y1 == h) {
+                    isFull = true;
+                }
+            }
+
+            const int32_t pw = x1 - x0;
+            const int32_t ph = y1 - y0;
+            if (pw > 0 && ph > 0) {
+                DirtyPatch patch;
+                patch.x = x0;
+                patch.y = y0;
+                patch.w = pw;
+                patch.h = ph;
+                patch.bgraPixels.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u);
+
+                const size_t rowBytes = static_cast<size_t>(pw) * 4u;
+                for (int32_t row = 0; row < ph; ++row) {
+                    const uint8_t *srcRow = src + static_cast<size_t>(y0 + row) * stride + static_cast<size_t>(x0) * 4u;
+                    uint8_t *mirrorRow = s->pixels.data() + (static_cast<size_t>(y0 + row) * w + static_cast<size_t>(x0)) * 4u;
+                    uint8_t *patchRow = patch.bgraPixels.data() + static_cast<size_t>(row) * rowBytes;
+                    memcpy(mirrorRow, srcRow, rowBytes);
+                    memcpy(patchRow, srcRow, rowBytes);
+                }
+
+                if (isFull) {
+                    s->pendingPatches.clear();
+                }
+                s->pendingPatches.push_back(std::move(patch));
             }
             wl_shm_buffer_end_access(shm);
 
@@ -896,20 +1036,21 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
                 s->y = std::max(0, (ws->logicalH - lh) / 2);
             }
 
-            if (!s->mapped) {
+            if (!s->mapped && s->role != WlSurfaceState::Role::Cursor) {
                 LOGI("Wayland surface id=%llu mapped: %dx%d (scale=%d role=%d)",
                      static_cast<unsigned long long>(s->id), w, h, s->bufferScale, static_cast<int>(s->role));
                 ws->owner->logDiagnostic("[Wayland] Surface mapped " + std::to_string(w) + "x" + std::to_string(h));
             }
             s->mapped = true;
-            s->pixelsDirty = true;
             wl_buffer_send_release(s->pendingBuffer);
             s->pendingBuffer = nullptr;
 
             if (s->role == WlSurfaceState::Role::Toplevel && ws->keyboardFocus == nullptr) {
                 ws->setKeyboardFocus(s);
             }
-            ws->sendRenderSnapshot();
+            if (s->role != WlSurfaceState::Role::Cursor || ws->cursorVisible) {
+                ws->sendRenderSnapshot();
+            }
         }
     } else if (!s->activeFrameCallbacks.empty()) {
         ws->flushFrameCallbacks();
@@ -920,7 +1061,10 @@ void surface_set_buffer_scale(wl_client *, wl_resource *res, int32_t scale) {
     auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
     if (s && scale > 0) s->pendingScale = scale;
 }
-void surface_damage_buffer(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
+void surface_damage_buffer(wl_client *, wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
+    auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
+    if (s) s->pendingBufDmg.add(x, y, w, h);
+}
 
 const struct wl_surface_interface kSurfaceIface = {
     surface_destroy,
@@ -1212,7 +1356,28 @@ void bind_wm_base(wl_client *client, void *data, uint32_t ver, uint32_t id) {
 }
 
 // wl_seat / wl_pointer / wl_keyboard / wl_touch
-void pointer_set_cursor(wl_client *, wl_resource *, uint32_t, wl_resource *, int32_t, int32_t) {}
+void apply_cursor_surface(WS *ws, wl_resource *surfRes, int32_t hx, int32_t hy) {
+    if (!ws) return;
+    if (surfRes) {
+        auto *cs = static_cast<WlSurfaceState *>(wl_resource_get_user_data(surfRes));
+        if (cs) {
+            cs->role = WlSurfaceState::Role::Cursor;
+            ws->cursorSurface = cs;
+            ws->cursorHotspotX = hx;
+            ws->cursorHotspotY = hy;
+        }
+    } else {
+        ws->cursorSurface = nullptr;
+    }
+    if (ws->cursorVisible) {
+        ws->sendRenderSnapshot();
+    }
+}
+
+void pointer_set_cursor(wl_client *, wl_resource *res, uint32_t, wl_resource *surfRes, int32_t hx, int32_t hy) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(res));
+    apply_cursor_surface(ws, surfRes, hx, hy);
+}
 void pointer_release(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
 const struct wl_pointer_interface kPointerIface = { pointer_set_cursor, pointer_release };
 void pointer_destroy_cb(wl_resource *res) {
@@ -1277,7 +1442,10 @@ void bind_seat(wl_client *client, void *data, uint32_t ver, uint32_t id) {
 void tablet_destroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
 const struct zwp_tablet_v2_interface kTabletIface = { tablet_destroy };
 
-void tablet_tool_set_cursor(wl_client *, wl_resource *, uint32_t, wl_resource *, int32_t, int32_t) {}
+void tablet_tool_set_cursor(wl_client *, wl_resource *res, uint32_t, wl_resource *surfRes, int32_t hx, int32_t hy) {
+    auto *ws = static_cast<WS *>(wl_resource_get_user_data(res));
+    apply_cursor_surface(ws, surfRes, hx, hy);
+}
 void tablet_tool_destroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
 const struct zwp_tablet_tool_v2_interface kTabletToolIface = { tablet_tool_set_cursor, tablet_tool_destroy };
 
@@ -1542,6 +1710,7 @@ void WaylandCompositor::onSurfaceCreated(ANativeWindow *window, int physW, int p
     resizeEv.x = static_cast<float>(physW_) / displayScale_;
     resizeEv.y = static_cast<float>(physH_) / displayScale_;
     resizeEv.pressure = displayScale_;
+    resizeEv.flag = true; // trigger full texture re-upload on new EGL context
     enqueueInput(std::move(resizeEv));
     renderCv_.notify_all();
 }
@@ -1633,16 +1802,30 @@ void WaylandCompositor::pushRenderSnapshot(std::vector<RenderLayer> &&layers, bo
     }
     {
         std::lock_guard<std::mutex> lk(renderMutex_);
-        // Preserve any unconsumed dirty pixel uploads for matching surfaceIds
+        // Preserve any unconsumed dirty sub-rect patches for matching surfaceIds
         if (!latestLayers_.empty()) {
             for (auto &newLayer : layers) {
-                if (!newLayer.dirty) {
+                bool hasFullReplacement = newLayer.fullReset;
+                if (!hasFullReplacement) {
+                    for (const auto &p : newLayer.patches) {
+                        if (p.x == 0 && p.y == 0 && p.w == newLayer.texWidth && p.h == newLayer.texHeight) {
+                            hasFullReplacement = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasFullReplacement) {
                     for (auto &oldLayer : latestLayers_) {
-                        if (oldLayer.surfaceId == newLayer.surfaceId && oldLayer.dirty &&
-                            oldLayer.texWidth == newLayer.texWidth && oldLayer.texHeight == newLayer.texHeight &&
-                            !oldLayer.bgraPixels.empty()) {
-                            newLayer.dirty = true;
-                            newLayer.bgraPixels = std::move(oldLayer.bgraPixels);
+                        if (oldLayer.surfaceId == newLayer.surfaceId &&
+                            oldLayer.texWidth == newLayer.texWidth &&
+                            oldLayer.texHeight == newLayer.texHeight &&
+                            !oldLayer.patches.empty()) {
+                            std::vector<DirtyPatch> merged;
+                            merged.reserve(oldLayer.patches.size() + newLayer.patches.size());
+                            for (auto &op : oldLayer.patches) merged.push_back(std::move(op));
+                            for (auto &np : newLayer.patches) merged.push_back(std::move(np));
+                            newLayer.patches = std::move(merged);
+                            if (oldLayer.fullReset) newLayer.fullReset = true;
                             break;
                         }
                     }
@@ -1701,9 +1884,24 @@ void WaylandCompositor::renderLoop() {
             });
             cleanupIds.swap(staleTextures_);
             if (renderDirty_ && renderer_.isReady()) {
-                snapshot = latestLayers_;
-                // Clear dirty flags in latestLayers_ so textures aren't re-uploaded redundantly
-                for (auto &l : latestLayers_) l.dirty = false;
+                snapshot.clear();
+                snapshot.reserve(latestLayers_.size());
+                for (auto &l : latestLayers_) {
+                    RenderLayer copy;
+                    copy.surfaceId = l.surfaceId;
+                    copy.x = l.x;
+                    copy.y = l.y;
+                    copy.logicalW = l.logicalW;
+                    copy.logicalH = l.logicalH;
+                    copy.texWidth = l.texWidth;
+                    copy.texHeight = l.texHeight;
+                    copy.isOpaque = l.isOpaque;
+                    copy.fullReset = l.fullReset;
+                    copy.patches = std::move(l.patches);
+                    l.patches.clear();
+                    l.fullReset = false;
+                    snapshot.push_back(std::move(copy));
+                }
                 if (!hasClients) strokes = bootstrapStrokes_;
                 renderDirty_ = false;
                 shouldDraw = true;

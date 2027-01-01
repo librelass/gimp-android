@@ -9,6 +9,14 @@
 
 namespace gimp_android {
 
+struct DirtyPatch {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> bgraPixels; // tightly packed w * h * 4 premultiplied BGRA8888
+};
+
 struct RenderLayer {
     uint64_t surfaceId = 0;
     float x = 0.0f;           // logical X in compositor viewport
@@ -18,8 +26,8 @@ struct RenderLayer {
     int texWidth = 0;         // backing pixel width
     int texHeight = 0;        // backing pixel height
     bool isOpaque = false;    // XRGB8888 vs ARGB8888
-    bool dirty = false;       // pixels updated since last upload
-    std::vector<uint8_t> bgraPixels; // premultiplied BGRA8888 from wl_shm
+    bool fullReset = false;   // reallocate / full texture replace
+    std::vector<DirtyPatch> patches; // dirty sub-rects to upload
 };
 
 struct BootstrapStrokePoint {

@@ -127,7 +127,7 @@ CORE_PLUGINS=(
     file-png file-jpeg file-webp file-tiff file-psd file-bmp file-gif-load file-gif-export
     file-svg file-tga file-ico file-dds file-pnm file-compressor file-gbr file-gih file-pat
     file-raw-data metadata selection-to-path compose decompose align-layers crop-zealous
-    gradient-map wavelet-decompose
+    gradient-map wavelet-decompose script-fu
 )
 for p in "${CORE_PLUGINS[@]}"; do
     bin="$GIMP_STAGE/lib/gimp/3.0/plug-ins/$p/$p"
@@ -135,6 +135,23 @@ for p in "${CORE_PLUGINS[@]}"; do
         cp -L "$bin" "$JNILIBS_DIR/libgimp_plugin_${p}.so"
     fi
 done
+
+# 6b. Copy GIMP 3 Script-Fu interpreter binary (referenced via .interp, not queried as a plug-in)
+if [ -x "$GIMP_STAGE/bin/gimp-script-fu-interpreter-3.0" ]; then
+    cp -L "$GIMP_STAGE/bin/gimp-script-fu-interpreter-3.0" "$JNILIBS_DIR/libgimp_interp_scriptfu.so"
+fi
+
+# 6c. Copy built third-party add-ons if present (Resynthesizer, Fourier, G'MIC-GTK)
+if [ -x "$BUILD_DIR/arm64/resynthesizer-stage/lib/gimp/3.0/plug-ins/resynthesizer/resynthesizer" ]; then
+    cp -L "$BUILD_DIR/arm64/resynthesizer-stage/lib/gimp/3.0/plug-ins/resynthesizer/resynthesizer" \
+        "$JNILIBS_DIR/libgimp_plugin_resynthesizer.so"
+fi
+if [ -x "$BUILD_DIR/arm64/fourier-build/fourier" ]; then
+    cp -L "$BUILD_DIR/arm64/fourier-build/fourier" "$JNILIBS_DIR/libgimp_plugin_fourier.so"
+fi
+if [ -x "$BUILD_DIR/arm64/gmic-build/gmic-gtk" ]; then
+    cp -L "$BUILD_DIR/arm64/gmic-build/gmic-gtk" "$JNILIBS_DIR/libgimp_plugin_gmic-gtk.so"
+fi
 
 # 7. Copy GIMP UI/color modules as libgimp_mod_*.so (filtered cleanly in gimpmoduledb.c)
 if [ -d "$GIMP_STAGE/lib/gimp/3.0/modules" ]; then
@@ -158,6 +175,13 @@ rm -rf "$ASSETS_STAGE"
 mkdir -p "$ASSETS_STAGE/share" "$ASSETS_STAGE/etc"
 cp -a "$GIMP_STAGE/share/gimp" "$ASSETS_STAGE/share/"
 cp -a "$GIMP_STAGE/etc/gimp" "$ASSETS_STAGE/etc/"
+if [ -d "$BUILD_DIR/arm64/resynthesizer-stage/lib/gimp/3.0/plug-ins" ]; then
+    mkdir -p "$ASSETS_STAGE/share/gimp/3.0/script-fu-plugins"
+    for d in "$BUILD_DIR/arm64/resynthesizer-stage/lib/gimp/3.0/plug-ins"/plug-in-*; do
+        [ -d "$d" ] || continue
+        cp -a "$d" "$ASSETS_STAGE/share/gimp/3.0/script-fu-plugins/"
+    done
+fi
 if [ -d "$SYSROOT/share/mypaint-data" ]; then
     cp -a "$SYSROOT/share/mypaint-data" "$ASSETS_STAGE/share/"
 fi

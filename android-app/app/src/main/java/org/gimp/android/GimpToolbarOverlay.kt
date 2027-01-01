@@ -43,6 +43,7 @@ class GimpToolbarOverlay(
     private var startTranslationX = 0f
     private var startTranslationY = 0f
     private var dragged = false
+    private val prefs = context.getSharedPreferences("gimp_tablet_prefs", Context.MODE_PRIVATE)
 
     init {
         orientation = VERTICAL
@@ -70,36 +71,86 @@ class GimpToolbarOverlay(
         }
         addView(buttonsContainer)
 
-        buttonsContainer.addView(makeChip("Undo") {
-            GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
-        })
-        buttonsContainer.addView(makeChip("Redo") {
-            GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
-        })
-        buttonsContainer.addView(makeChip("Ctrl") { v ->
-            ctrlLocked = !ctrlLocked
-            toggleModifier(KeyEvent.KEYCODE_CTRL_LEFT, ctrlLocked, v as TextView)
-        })
-        buttonsContainer.addView(makeChip("Shift") { v ->
-            shiftLocked = !shiftLocked
-            toggleModifier(KeyEvent.KEYCODE_SHIFT_LEFT, shiftLocked, v as TextView)
-        })
-        buttonsContainer.addView(makeChip("Alt") { v ->
-            altLocked = !altLocked
-            toggleModifier(KeyEvent.KEYCODE_ALT_LEFT, altLocked, v as TextView)
-        })
-        buttonsContainer.addView(makeChip("Pan") { v ->
-            spaceLocked = !spaceLocked
-            toggleModifier(KeyEvent.KEYCODE_SPACE, spaceLocked, v as TextView)
-        })
-        buttonsContainer.addView(makeChip("Pen") { v ->
-            stylusOnly = !stylusOnly
-            onToggleStylusOnly(stylusOnly)
-            styleChip(v as TextView, stylusOnly)
-        })
-        buttonsContainer.addView(makeChip("Keys") { onToggleKeyboard() })
-        buttonsContainer.addView(makeChip("Open") { onOpenFile() })
-        buttonsContainer.addView(makeChip("Export") { onExportFile() })
+        buttonsContainer.addView(makeRow(
+            makeChip("Undo") {
+                GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
+            },
+            makeChip("Redo") {
+                GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Ctrl") { v ->
+                ctrlLocked = !ctrlLocked
+                toggleModifier(KeyEvent.KEYCODE_CTRL_LEFT, ctrlLocked, v as TextView)
+            },
+            makeChip("Shift") { v ->
+                shiftLocked = !shiftLocked
+                toggleModifier(KeyEvent.KEYCODE_SHIFT_LEFT, shiftLocked, v as TextView)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Alt") { v ->
+                altLocked = !altLocked
+                toggleModifier(KeyEvent.KEYCODE_ALT_LEFT, altLocked, v as TextView)
+            },
+            makeChip("Pan") { v ->
+                spaceLocked = !spaceLocked
+                toggleModifier(KeyEvent.KEYCODE_SPACE, spaceLocked, v as TextView)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Pen") { v ->
+                stylusOnly = !stylusOnly
+                onToggleStylusOnly(stylusOnly)
+                styleChip(v as TextView, stylusOnly)
+            },
+            makeChip("Canvas") {
+                GimpNativeBridge.nativeSendShortcut('\t'.code, ctrl = false, shift = false, alt = false)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Size -") {
+                GimpNativeBridge.nativeSendShortcut('['.code, ctrl = false, shift = false, alt = false)
+            },
+            makeChip("Size +") {
+                GimpNativeBridge.nativeSendShortcut(']'.code, ctrl = false, shift = false, alt = false)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Fit") {
+                GimpNativeBridge.nativeSendShortcut('j'.code, ctrl = true, shift = true, alt = false)
+            },
+            makeChip("Swap") {
+                GimpNativeBridge.nativeSendShortcut('x'.code, ctrl = false, shift = false, alt = false)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Keys") { onToggleKeyboard() },
+            makeChip("Save") {
+                GimpNativeBridge.nativeSendShortcut('s'.code, ctrl = true, shift = false, alt = false)
+            }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Open") { onOpenFile() },
+            makeChip("Export") { onExportFile() }
+        ))
+
+        post {
+            if (prefs.contains("quickbar_tx") && prefs.contains("quickbar_ty")) {
+                val tx = prefs.getFloat("quickbar_tx", 0f)
+                val ty = prefs.getFloat("quickbar_ty", 0f)
+                val parentView = parent as? View
+                if (parentView != null && parentView.width > 0 && parentView.height > 0) {
+                    val minTx = -left.toFloat() + dp(6)
+                    val maxTx = (parentView.width - right - dp(6)).toFloat()
+                    val minTy = -top.toFloat() + dp(6)
+                    val maxTy = (parentView.height - bottom - dp(6)).toFloat()
+                    translationX = tx.coerceIn(minTx, maxTx.coerceAtLeast(minTx))
+                    translationY = ty.coerceIn(minTy, maxTy.coerceAtLeast(minTy))
+                }
+            }
+        }
     }
 
     private fun handleDragOrToggle(ev: MotionEvent): Boolean {
@@ -135,7 +186,12 @@ class GimpToolbarOverlay(
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                if (!dragged) {
+                if (dragged) {
+                    prefs.edit()
+                        .putFloat("quickbar_tx", translationX)
+                        .putFloat("quickbar_ty", translationY)
+                        .apply()
+                } else {
                     expanded = !expanded
                     buttonsContainer.visibility = if (expanded) View.VISIBLE else View.GONE
                     handleBtn.text = if (expanded) "✕" else "☰"
@@ -152,6 +208,21 @@ class GimpToolbarOverlay(
         styleChip(chip, active)
     }
 
+    private fun makeRow(left: View, right: View): LinearLayout {
+        return LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(4)
+            layoutParams = lp
+            addView(left)
+            val rightLp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+            rightLp.marginStart = dp(4)
+            right.layoutParams = rightLp
+            addView(right)
+        }
+    }
+
     private fun makeChip(label: String, onClick: (View) -> Unit): TextView {
         return TextView(context).apply {
             text = label
@@ -162,9 +233,6 @@ class GimpToolbarOverlay(
             minHeight = dp(32)
             setPadding(dp(6), dp(4), dp(6), dp(4))
             background = roundedBg(Color.argb(190, 50, 53, 64), dp(8).toFloat())
-            val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
-            lp.topMargin = dp(4)
-            layoutParams = lp
             setOnClickListener(onClick)
         }
     }

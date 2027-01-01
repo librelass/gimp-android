@@ -275,16 +275,29 @@ void GlesRenderer::renderLayers(const std::vector<RenderLayer> &layers,
                 glBindTexture(GL_TEXTURE_2D, entry.texId);
             }
 
-            if (layer.dirty && !layer.bgraPixels.empty()) {
+            if (!layer.patches.empty()) {
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-                if (entry.w != layer.texWidth || entry.h != layer.texHeight) {
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, layer.texWidth, layer.texHeight, 0,
-                                 GL_RGBA, GL_UNSIGNED_BYTE, layer.bgraPixels.data());
-                    entry.w = layer.texWidth;
-                    entry.h = layer.texHeight;
-                } else {
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, layer.texWidth, layer.texHeight,
-                                    GL_RGBA, GL_UNSIGNED_BYTE, layer.bgraPixels.data());
+                bool needAlloc = (entry.w != layer.texWidth || entry.h != layer.texHeight || layer.fullReset);
+                for (const auto &patch : layer.patches) {
+                    if (patch.w <= 0 || patch.h <= 0 || patch.bgraPixels.empty()) continue;
+                    if (needAlloc && patch.x == 0 && patch.y == 0 &&
+                        patch.w == layer.texWidth && patch.h == layer.texHeight) {
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, layer.texWidth, layer.texHeight, 0,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, patch.bgraPixels.data());
+                        entry.w = layer.texWidth;
+                        entry.h = layer.texHeight;
+                        needAlloc = false;
+                    } else {
+                        if (entry.w != layer.texWidth || entry.h != layer.texHeight) {
+                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, layer.texWidth, layer.texHeight, 0,
+                                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                            entry.w = layer.texWidth;
+                            entry.h = layer.texHeight;
+                        }
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, patch.x, patch.y, patch.w, patch.h,
+                                        GL_RGBA, GL_UNSIGNED_BYTE, patch.bgraPixels.data());
+                        needAlloc = false;
+                    }
                 }
             }
 

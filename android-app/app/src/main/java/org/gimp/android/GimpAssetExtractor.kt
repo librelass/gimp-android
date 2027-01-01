@@ -60,15 +60,50 @@ object GimpAssetExtractor {
             } else {
                 Log.i(TAG, "No $ASSET_ARCHIVE bundled yet (Milestone 1/2 mode).")
             }
+            // Clear cached pluginrc on APK upgrade so newly bundled plug-ins are queried cleanly
+            File(gimpConfigDir, "pluginrc").delete()
             stamp.writeText(versionStamp)
         }
 
         writeFontconfig(rootDir, cacheDir)
         writePixbufLoadersCache(context, rootDir)
+        writeScriptFuInterpreterConfig(context, rootDir, gimpConfigDir)
         writeTabletGtkCss(gtkConfigDir, configDir, workspaceDir, needsExtract)
         writeDefaultGimpRc(context, rootDir, gimpConfigDir, cacheDir)
 
         return rootDir
+    }
+
+    private fun writeScriptFuInterpreterConfig(
+        context: Context,
+        prefixDir: File,
+        gimpConfigDir: File
+    ) {
+        val interpBin = File(context.applicationInfo.nativeLibraryDir, "libgimp_interp_scriptfu.so")
+        val interpDir = File(gimpConfigDir, "interpreters").apply { mkdirs() }
+        val interpFile = File(interpDir, "gimp-script-fu-interpreter.interp")
+        if (interpBin.exists()) {
+            val binPath = interpBin.absolutePath
+            interpFile.writeText(
+                listOf(
+                    "gimp-script-fu-interpreter=$binPath",
+                    "gimp-script-fu-interpreter-3.0=$binPath",
+                    "/usr/bin/gimp-script-fu-interpreter=$binPath",
+                    "/usr/bin/gimp-script-fu-interpreter-3.0=$binPath",
+                    ",ScriptFu,E,,scm,,$binPath,"
+                ).joinToString("\n") + "\n"
+            )
+        }
+
+        // ZipInputStream does not preserve POSIX +x permissions, so mark bundled .scm plug-ins executable.
+        val scmPluginDir = File(prefixDir, "share/gimp/3.0/script-fu-plugins")
+        if (scmPluginDir.isDirectory) {
+            scmPluginDir.walkTopDown().forEach { f ->
+                if (f.isFile && f.name.endsWith(".scm")) {
+                    f.setExecutable(true, false)
+                }
+            }
+        }
     }
 
     private fun writePixbufLoadersCache(context: Context, prefixDir: File) {
@@ -170,7 +205,7 @@ object GimpAssetExtractor {
                 """
                 [Settings]
                 gtk-application-prefer-dark-theme=1
-                gtk-font-name=Roboto 10
+                gtk-font-name=Roboto 9.5
                 gtk-icon-theme-name=Default
                 gtk-fallback-icon-theme=Adwaita
                 gtk-cursor-theme-size=28
@@ -243,7 +278,10 @@ object GimpAssetExtractor {
         val tmpDir = File(context.cacheDir, "gimp-tmp").apply { mkdirs() }
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val dataDir = File(prefixDir, "share/gimp/3.0").absolutePath
+        val scmPluginDir = File(prefixDir, "share/gimp/3.0/script-fu-plugins").absolutePath
+        val interpDir = File(gimpConfigDir, "interpreters").absolutePath
         val mypaintDir = File(prefixDir, "share/mypaint-data/2.0/brushes").absolutePath
+        val pluginPathValue = "$nativeLibDir:$scmPluginDir"
 
         // Verified GIMP 3.2.8 gimprc keys tuned for Lenovo Idea Tab (6 GB RAM, Android 16)
         val gimprc = File(gimpConfigDir, "gimprc")
@@ -253,7 +291,8 @@ object GimpAssetExtractor {
                 # GIMP 3.2.8 Android 16 Tablet Configuration
                 (temp-path "${tmpDir.absolutePath}")
                 (swap-path "${cacheDir.absolutePath}")
-                (plug-in-path "${nativeLibDir}")
+                (plug-in-path "$pluginPathValue")
+                (interpreter-path "$interpDir")
                 (module-path "${nativeLibDir}")
                 (mypaint-brush-path "${mypaintDir}")
                 (theme-path "${gimpConfigDir.absolutePath}/themes:${dataDir}/themes")
@@ -270,16 +309,23 @@ object GimpAssetExtractor {
             )
         } else {
             // Android 11-16 randomizes the /data/app/~~HASH==/ folder on every APK update,
-            // so always keep plug-in-path and module-path synced to the current nativeLibraryDir.
+            // so always keep plug-in-path, interpreter-path, and module-path synced.
             var text = gimprc.readText()
             val pluginRegex = Regex("""\(plug-in-path\s+"[^"]*"\)""")
+            val interpRegex = Regex("""\(interpreter-path\s+"[^"]*"\)""")
             val moduleRegex = Regex("""\(module-path\s+"[^"]*"\)""")
-            val newPluginLine = """(plug-in-path "$nativeLibDir")"""
+            val newPluginLine = """(plug-in-path "$pluginPathValue")"""
+            val newInterpLine = """(interpreter-path "$interpDir")"""
             val newModuleLine = """(module-path "$nativeLibDir")"""
             text = if (pluginRegex.containsMatchIn(text)) {
                 pluginRegex.replace(text, Regex.escapeReplacement(newPluginLine))
             } else {
                 "$text\n$newPluginLine"
+            }
+            text = if (interpRegex.containsMatchIn(text)) {
+                interpRegex.replace(text, Regex.escapeReplacement(newInterpLine))
+            } else {
+                "$text\n$newInterpLine"
             }
             text = if (moduleRegex.containsMatchIn(text)) {
                 moduleRegex.replace(text, Regex.escapeReplacement(newModuleLine))

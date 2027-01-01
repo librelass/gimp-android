@@ -103,6 +103,16 @@ Java_org_gimp_android_GimpNativeBridge_nativePointerMotion(JNIEnv *, jobject, jf
     if (!gCompositor) return;
     InputEvent ev{InputEvent::Type::PointerMotion};
     ev.x = x; ev.y = y; ev.timeMs = static_cast<uint32_t>(timeMs);
+    ev.flag = false;
+    gCompositor->enqueueInput(std::move(ev));
+}
+
+JNIEXPORT void JNICALL
+Java_org_gimp_android_GimpNativeBridge_nativeMouseHoverMotion(JNIEnv *, jobject, jfloat x, jfloat y, jint timeMs) {
+    if (!gCompositor) return;
+    InputEvent ev{InputEvent::Type::PointerMotion};
+    ev.x = x; ev.y = y; ev.timeMs = static_cast<uint32_t>(timeMs);
+    ev.flag = true;
     gCompositor->enqueueInput(std::move(ev));
 }
 

@@ -14,6 +14,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -46,6 +47,8 @@ class GimpSurfaceView @JvmOverloads constructor(
         private const val TAP_MAX_SLOP_PX = 36f
         private const val FINGER_DISAMBIG_DELAY_MS = 65L
         private const val FINGER_DRAG_SLOP_PX = 16f
+        private const val ZOOM_STEP_PX = 24f
+        private const val ROTATE_ACTIVATION_DEG = 14f
     }
 
     var displayScale: Float = computeOptimalDisplayScale()
@@ -62,11 +65,14 @@ class GimpSurfaceView @JvmOverloads constructor(
     private var gestureStartTimeMs = 0L
     private var gestureStartMidX = 0f
     private var gestureStartMidY = 0f
+    private var gestureStartSpan = 0f
+    private var gestureStartAngle = 0f
     private var prevMidX = 0f
     private var prevMidY = 0f
     private var prevSpan = 0f
     private var gestureMoved = false
     private var middlePanPressed = false
+    private var rotateActive = false
     private var zoomAccumulator = 0f
 
     // Track single-finger pointer emulation with short multi-touch disambiguation window
@@ -184,7 +190,7 @@ class GimpSurfaceView @JvmOverloads constructor(
         }
 
         if (toolType == MotionEvent.TOOL_TYPE_MOUSE) {
-            GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+            GimpNativeBridge.nativeMouseHoverMotion(x, y, timeMs)
             return true
         }
 
@@ -329,14 +335,15 @@ class GimpSurfaceView @JvmOverloads constructor(
                 GimpNativeBridge.nativeStylusDown(x, y, pressure, tx, ty, timeMs)
             }
             MotionEvent.ACTION_MOVE -> {
-                // Deliver historical batched samples for buttery-smooth high-refresh stylus strokes!
+                // Deliver historical batched samples with per-sample tilt/pressure for silky stylus strokes
                 val historySize = event.historySize
                 for (h in 0 until historySize) {
                     val hx = event.getHistoricalX(0, h) / displayScale
                     val hy = event.getHistoricalY(0, h) / displayScale
                     val hp = event.getHistoricalPressure(0, h).coerceIn(0.01f, 1.0f)
                     val ht = event.getHistoricalEventTime(h).toInt()
-                    GimpNativeBridge.nativeStylusMotion(hx, hy, hp, tx, ty, ht)
+                    val (htx, hty) = extractHistoricalTiltDegrees(event, 0, h)
+                    GimpNativeBridge.nativeStylusMotion(hx, hy, hp, htx, hty, ht)
                 }
                 GimpNativeBridge.nativeStylusMotion(x, y, pressure, tx, ty, timeMs)
             }
@@ -365,10 +372,35 @@ class GimpSurfaceView @JvmOverloads constructor(
     private fun extractTiltDegrees(event: MotionEvent, pointerIndex: Int): Pair<Float, Float> {
         val tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex).toDouble()
         val orientRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex).toDouble()
+        return tiltOrientationToXY(tiltRad, orientRad)
+    }
+
+    private fun extractHistoricalTiltDegrees(event: MotionEvent, pointerIndex: Int, pos: Int): Pair<Float, Float> {
+        val tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, pos).toDouble()
+        val orientRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, pos).toDouble()
+        return tiltOrientationToXY(tiltRad, orientRad)
+    }
+
+    private fun tiltOrientationToXY(tiltRad: Double, orientRad: Double): Pair<Float, Float> {
         val tiltDeg = Math.toDegrees(tiltRad)
         val tiltX = (sin(orientRad) * tiltDeg).toFloat().coerceIn(-90f, 90f)
         val tiltY = (-cos(orientRad) * tiltDeg).toFloat().coerceIn(-90f, 90f)
         return Pair(tiltX, tiltY)
+    }
+
+    private fun normalizeAngleDeltaDeg(deltaRad: Float): Float {
+        var deg = Math.toDegrees(deltaRad.toDouble()).toFloat()
+        while (deg > 180f) deg -= 360f
+        while (deg < -180f) deg += 360f
+        return deg
+    }
+
+    private fun endActiveRotate(timeMs: Int) {
+        if (rotateActive) {
+            GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_SHIFT_LEFT, false, 0, 0, timeMs)
+            rotateActive = false
+        }
     }
 
     private fun handleMouseTouchEvent(event: MotionEvent) {
@@ -411,6 +443,7 @@ class GimpSurfaceView @JvmOverloads constructor(
             gestureStartTimeMs = SystemClock.uptimeMillis()
             gestureMoved = false
             middlePanPressed = false
+            rotateActive = false
             zoomAccumulator = 0f
 
             val midX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -420,6 +453,8 @@ class GimpSurfaceView @JvmOverloads constructor(
             prevMidX = midX
             prevMidY = midY
             prevSpan = hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+            gestureStartSpan = prevSpan.coerceAtLeast(1f)
+            gestureStartAngle = atan2(event.getY(1) - event.getY(0), event.getX(1) - event.getX(0))
             return
         }
 
@@ -432,40 +467,72 @@ class GimpSurfaceView @JvmOverloads constructor(
                 if (count >= 2) {
                     val midX = (event.getX(0) + event.getX(1)) * 0.5f
                     val midY = (event.getY(0) + event.getY(1)) * 0.5f
-                    val span = hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+                    val dx = event.getX(1) - event.getX(0)
+                    val dy = event.getY(1) - event.getY(0)
+                    val span = hypot(dx, dy)
+                    val curAngle = atan2(dy, dx)
 
                     val totalMove = hypot(midX - gestureStartMidX, midY - gestureStartMidY)
                     val spanDelta = span - prevSpan
+                    val angleDiffDeg = normalizeAngleDeltaDeg(curAngle - gestureStartAngle)
+                    val scaleRatioDelta = abs(span / gestureStartSpan - 1f)
 
-                    if (!gestureMoved && (totalMove > TAP_MAX_SLOP_PX || abs(spanDelta) > 24f)) {
+                    if (!gestureMoved && (totalMove > TAP_MAX_SLOP_PX || abs(spanDelta) > 20f || abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG)) {
                         gestureMoved = true
                     }
 
                     if (gestureMoved) {
-                        val logicalX = midX / displayScale
-                        val logicalY = midY / displayScale
-
-                        // Pinch-to-zoom -> Ctrl + vertical scroll at midpoint
-                        zoomAccumulator += spanDelta
-                        if (abs(zoomAccumulator) > 42f) {
+                        // Engage smooth 1:1 canvas rotation (Shift + Middle-drag around viewport center)
+                        // when two fingers clearly twist without pinching.
+                        if (!rotateActive && abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG && scaleRatioDelta < 0.18f) {
                             if (middlePanPressed) {
                                 GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
                                 middlePanPressed = false
                             }
-                            GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
-                            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, true, KeyEvent.META_CTRL_ON, 0, timeMs)
-                            val scrollStep = if (zoomAccumulator > 0f) -15f else 15f
-                            GimpNativeBridge.nativePointerScroll(0f, scrollStep, timeMs)
-                            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, false, 0, 0, timeMs)
-                            zoomAccumulator = 0f
+                            val cx = (width / displayScale) * 0.5f
+                            val cy = (height / displayScale) * 0.5f
+                            val r = 160f
+                            val sx = cx + r * cos(curAngle.toDouble()).toFloat()
+                            val sy = cy + r * sin(curAngle.toDouble()).toFloat()
+                            GimpNativeBridge.nativePointerMotion(sx, sy, timeMs)
+                            GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_SHIFT_LEFT, true, KeyEvent.META_SHIFT_ON, 0, timeMs)
+                            GimpNativeBridge.nativePointerButton(BTN_MIDDLE, true, timeMs)
+                            rotateActive = true
+                        }
+
+                        if (rotateActive) {
+                            val cx = (width / displayScale) * 0.5f
+                            val cy = (height / displayScale) * 0.5f
+                            val r = 160f
+                            val rx = cx + r * cos(curAngle.toDouble()).toFloat()
+                            val ry = cy + r * sin(curAngle.toDouble()).toFloat()
+                            GimpNativeBridge.nativePointerMotion(rx, ry, timeMs)
                         } else {
-                            // Two-finger pan -> Middle-mouse drag on GIMP canvas
-                            if (!middlePanPressed) {
-                                GimpNativeBridge.nativePointerMotion(prevMidX / displayScale, prevMidY / displayScale, timeMs)
-                                GimpNativeBridge.nativePointerButton(BTN_MIDDLE, true, timeMs)
-                                middlePanPressed = true
+                            val logicalX = midX / displayScale
+                            val logicalY = midY / displayScale
+
+                            // Pinch-to-zoom -> Ctrl + vertical scroll at midpoint
+                            zoomAccumulator += spanDelta
+                            if (abs(zoomAccumulator) > ZOOM_STEP_PX) {
+                                if (middlePanPressed) {
+                                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+                                    middlePanPressed = false
+                                }
+                                GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
+                                GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, true, KeyEvent.META_CTRL_ON, 0, timeMs)
+                                val scrollStep = if (zoomAccumulator > 0f) -15f else 15f
+                                GimpNativeBridge.nativePointerScroll(0f, scrollStep, timeMs)
+                                GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, false, 0, 0, timeMs)
+                                zoomAccumulator = 0f
+                            } else {
+                                // Two-finger pan -> Middle-mouse drag on GIMP canvas
+                                if (!middlePanPressed) {
+                                    GimpNativeBridge.nativePointerMotion(prevMidX / displayScale, prevMidY / displayScale, timeMs)
+                                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, true, timeMs)
+                                    middlePanPressed = true
+                                }
+                                GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
                             }
-                            GimpNativeBridge.nativePointerMotion(logicalX, logicalY, timeMs)
                         }
                     }
 
@@ -475,12 +542,16 @@ class GimpSurfaceView @JvmOverloads constructor(
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (count <= 2 && middlePanPressed) {
-                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
-                    middlePanPressed = false
+                if (count <= 2) {
+                    endActiveRotate(timeMs)
+                    if (middlePanPressed) {
+                        GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+                        middlePanPressed = false
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                endActiveRotate(timeMs)
                 if (middlePanPressed) {
                     GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
                     middlePanPressed = false
@@ -490,6 +561,7 @@ class GimpSurfaceView @JvmOverloads constructor(
                     when (maxFingerCount) {
                         2 -> GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
                         3 -> GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
+                        4 -> GimpNativeBridge.nativeSendShortcut('\t'.code, ctrl = false, shift = false, alt = false)
                     }
                 }
                 multiTouchActive = false
