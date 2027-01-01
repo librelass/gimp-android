@@ -1,4 +1,4 @@
-# GIMP 3.2.8 for Android Tablets
+# The Unofficial GIMP 3.2.8 for Android Tablets
 
 A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablets (Android 10-16, 16 KB ELF page-aligned). No Termux, no external X11/VNC app, and no root required.
 
