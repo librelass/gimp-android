@@ -70,8 +70,88 @@ object GimpAssetExtractor {
         writeScriptFuInterpreterConfig(context, rootDir, gimpConfigDir)
         writeTabletGtkCss(gtkConfigDir, configDir, workspaceDir, needsExtract)
         writeDefaultGimpRc(context, rootDir, gimpConfigDir, cacheDir)
+        writeDefaultTabletSessionRc(gimpConfigDir, force = false)
 
         return rootDir
+    }
+
+    /**
+     * Writes a clean tablet-first single-window GIMP session layout with a wider left
+     * Tool Options dock (260px) so slider labels (Size, Aspect Ratio, Angle, Spacing,
+     * Hardness, Force) never clip on landscape tablets.
+     */
+    fun writeDefaultTabletSessionRc(gimpConfigDir: File, force: Boolean) {
+        gimpConfigDir.mkdirs()
+        val sessionRc = File(gimpConfigDir, "sessionrc")
+        if (sessionRc.exists() && !force) return
+        sessionRc.writeText(
+            """
+            # GIMP tablet-optimized default sessionrc
+            (session-info "toplevel"
+                (factory-entry "gimp-empty-image-window")
+                (position 0 0)
+                (size 1280 800))
+            (session-info "toplevel"
+                (factory-entry "gimp-single-image-window")
+                (position 0 0)
+                (size 1280 800)
+                (open-on-exit)
+                (aux-info
+                    (left-docks-width "260")
+                    (right-docks-width "260")
+                    (maximized "yes"))
+                (gimp-toolbox
+                    (side left)
+                    (book
+                        (current-page 0)
+                        (dockable "gimp-tool-options"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))))
+                (gimp-dock
+                    (side right)
+                    (book
+                        (current-page 0)
+                        (dockable "gimp-brush-grid"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-pattern-grid"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-gradient-list"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-color-editor"
+                            (tab-style automatic)))
+                    (book
+                        (position 300)
+                        (current-page 0)
+                        (dockable "gimp-layer-list"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-channel-list"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-path-list"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true")))
+                        (dockable "gimp-undo-history"
+                            (tab-style automatic)
+                            (aux-info
+                                (show-button-bar "true"))))))
+            (hide-docks no)
+            (single-window-mode yes)
+            (show-tabs yes)
+            (tabs-position 0)
+            (last-tip-shown 0)
+            """.trimIndent() + "\n"
+        )
     }
 
     private fun writeScriptFuInterpreterConfig(
@@ -256,6 +336,12 @@ object GimpAssetExtractor {
                 scale slider {
                     min-width: 20px;
                     min-height: 20px;
+                }
+                GimpSpinScale, spinbutton {
+                    min-height: 24px;
+                }
+                GimpSpinScale entry {
+                    padding: 1px 4px;
                 }
                 notebook > header tab {
                     min-height: 28px;

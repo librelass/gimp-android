@@ -1,12 +1,15 @@
 package org.gimp.android
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 
 /**
  * Bridges Android 16 Storage Access Framework (content:// URIs) to local POSIX
@@ -23,6 +26,17 @@ object GimpSafBridge {
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: "imported_${System.currentTimeMillis()}.png"
+
+            // Transparent hardware HEIC / HEIF / AVIF decoding via Android ImageDecoder -> lossless PNG
+            val mime = context.contentResolver.getType(uri)?.lowercase(Locale.US) ?: ""
+            val lower = rawName.lowercase(Locale.US)
+            val isHeifOrAvif = lower.endsWith(".heic") || lower.endsWith(".heif") || lower.endsWith(".avif") ||
+                mime.contains("heic") || mime.contains("heif") || mime.contains("avif")
+            if (isHeifOrAvif) {
+                val decoded = transcodeViaImageDecoder(context, uri, workspaceDir, rawName)
+                if (decoded != null) return decoded
+            }
+
             val dest = resolveUniqueDestFile(workspaceDir, rawName)
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(dest).use { output ->
@@ -34,6 +48,47 @@ object GimpSafBridge {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import URI $uri", e)
             null
+        }
+    }
+
+    private fun transcodeViaImageDecoder(
+        context: Context,
+        uri: Uri,
+        workspaceDir: File,
+        rawName: String
+    ): File? {
+        return try {
+            val dot = rawName.lastIndexOf('.')
+            val stem = if (dot > 0) rawName.substring(0, dot) else rawName
+            val dest = resolveUniqueDestFile(workspaceDir, "${stem}.png")
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+            }
+            FileOutputStream(dest).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            bitmap.recycle()
+            Log.i(TAG, "Hardware-decoded HEIC/AVIF to ${dest.absolutePath} (${dest.length()} bytes)")
+            dest
+        } catch (e: Exception) {
+            Log.w(TAG, "ImageDecoder transcode failed for $rawName, falling back to raw copy", e)
+            null
+        }
+    }
+
+    fun guessMimeType(fileName: String): String {
+        return when (fileName.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "tif", "tiff" -> "image/tiff"
+            "svg" -> "image/svg+xml"
+            "pdf" -> "application/pdf"
+            else -> "application/octet-stream"
         }
     }
 

@@ -4,10 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +28,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -39,6 +42,8 @@ class GimpActivity : AppCompatActivity() {
     }
 
     private lateinit var surfaceView: GimpSurfaceView
+    private lateinit var quickBar: GimpToolbarOverlay
+    private lateinit var tabletPrefs: GimpTabletPrefs
     private lateinit var statusContainer: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusLogView: TextView
@@ -186,9 +191,88 @@ class GimpActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showShareFilePicker() {
+        val files = GimpSafBridge.listWorkspaceFiles(workspaceDir)
+        if (files.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Save or export your image inside GIMP to workspace/ first",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (files.size == 1) {
+            shareWorkspaceFile(files[0])
+            return
+        }
+        val labels = files.map { file ->
+            "${file.name} (${GimpSafBridge.formatFileSize(file.length())})"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Share file from workspace")
+            .setItems(labels) { _, which ->
+                shareWorkspaceFile(files[which])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun shareWorkspaceFile(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val mime = GimpSafBridge.guessMimeType(file.name)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to share ${file.name}", e)
+            Toast.makeText(this, "Could not share ${file.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyTabletPrefs() {
+        surfaceView.applyPrefs(tabletPrefs)
+        if (::quickBar.isInitialized) {
+            quickBar.syncStylusOnlyState(tabletPrefs.stylusOnlyMode)
+        }
+        if (tabletPrefs.keepScreenAwake) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        val desiredOrient = when (tabletPrefs.orientationMode) {
+            GimpTabletPrefs.ORIENT_AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            GimpTabletPrefs.ORIENT_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (requestedOrientation != desiredOrient) {
+            requestedOrientation = desiredOrient
+        }
+    }
+
+    private fun openTabletSettings() {
+        val gimpConfigDir = File(filesDir, "config/GIMP/3.0")
+        GimpSettingsDialog.show(
+            context = this,
+            prefs = tabletPrefs,
+            onSettingsChanged = { applyTabletPrefs() },
+            onResetWorkspaceLayout = {
+                File(gimpConfigDir, "sessionrc").delete()
+                File(gimpConfigDir, "dockrc").delete()
+                GimpAssetExtractor.writeDefaultTabletSessionRc(gimpConfigDir, force = true)
+            },
+            onReindexPlugins = {
+                File(gimpConfigDir, "pluginrc").delete()
+            }
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        tabletPrefs = GimpTabletPrefs(this)
         enableImmersiveMode()
 
         workspaceDir = File(filesDir, "workspace").apply { mkdirs() }
@@ -206,12 +290,15 @@ class GimpActivity : AppCompatActivity() {
             )
         )
 
-        val quickBar = GimpToolbarOverlay(
+        quickBar = GimpToolbarOverlay(
             context = this,
             onOpenFile = { openDocumentLauncher.launch(arrayOf("image/*", "application/octet-stream", "*/*")) },
             onExportFile = { showExportFilePicker() },
+            onShareFile = { showShareFilePicker() },
+            onOpenSettings = { openTabletSettings() },
             onToggleKeyboard = { toggleSoftKeyboard() },
             onToggleStylusOnly = { enabled ->
+                tabletPrefs.stylusOnlyMode = enabled
                 surfaceView.stylusOnlyMode = enabled
                 Toast.makeText(
                     this,
@@ -220,6 +307,7 @@ class GimpActivity : AppCompatActivity() {
                 ).show()
             }
         )
+        applyTabletPrefs()
         root.addView(
             quickBar,
             FrameLayout.LayoutParams(
@@ -331,12 +419,33 @@ class GimpActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val uri = intent?.data ?: return
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val extraUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                extraUri ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            else -> intent.data
+        }
+        if (uri == null) return
         ioExecutor.execute {
             val file = GimpSafBridge.importUriToWorkspace(this, uri, workspaceDir)
             if (file != null) {
                 if (compositorInitialized && GimpNativeBridge.nativeIsClientRunning()) {
-                    GimpNativeBridge.nativeOpenFileInClient(file.absolutePath)
+                    val opened = GimpNativeBridge.nativeOpenFileInClient(file.absolutePath)
+                    runOnUiThread {
+                        val msg = if (opened) {
+                            "Opening ${file.name} in GIMP"
+                        } else {
+                            "Imported ${file.name} to workspace/"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
                 } else {
                     pendingOpenPath = file.absolutePath
                 }

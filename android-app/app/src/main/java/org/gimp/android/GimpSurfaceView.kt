@@ -53,6 +53,34 @@ class GimpSurfaceView @JvmOverloads constructor(
 
     var displayScale: Float = computeOptimalDisplayScale()
     var stylusOnlyMode: Boolean = false
+    var palmCooldownMs: Long = PALM_COOLDOWN_MS
+    var barrelButtonAction: Int = GimpTabletPrefs.BARREL_NATIVE
+    var gesturePanZoomEnabled: Boolean = true
+    var gestureRotateEnabled: Boolean = true
+    var gestureTapUndoRedoEnabled: Boolean = true
+    var gestureFourFingerCanvasEnabled: Boolean = true
+
+    private var surfaceReady = false
+    private var lastStylusX = 0f
+    private var lastStylusY = 0f
+
+    fun applyPrefs(prefs: GimpTabletPrefs) {
+        stylusOnlyMode = prefs.stylusOnlyMode
+        palmCooldownMs = prefs.palmCooldownMs
+        barrelButtonAction = prefs.barrelButtonAction
+        gesturePanZoomEnabled = prefs.gesturePanZoom
+        gestureRotateEnabled = prefs.gestureRotate
+        gestureTapUndoRedoEnabled = prefs.gestureTapUndoRedo
+        gestureFourFingerCanvasEnabled = prefs.gestureFourFingerCanvas
+
+        val newScale = prefs.resolveDisplayScale(resources.displayMetrics.density)
+        if (abs(newScale - displayScale) > 0.01f) {
+            displayScale = newScale
+            if (surfaceReady && width > 0 && height > 0) {
+                GimpNativeBridge.nativeOnSurfaceChanged(holder.surface, width, height, displayScale)
+            }
+        }
+    }
 
     private var stylusInProximity = false
     private var stylusIsDown = false
@@ -119,15 +147,18 @@ class GimpSurfaceView @JvmOverloads constructor(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceReady = true
         val frame = holder.surfaceFrame
         GimpNativeBridge.nativeOnSurfaceCreated(holder.surface, frame.width(), frame.height(), displayScale)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        surfaceReady = true
         GimpNativeBridge.nativeOnSurfaceChanged(holder.surface, width, height, displayScale)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
         GimpNativeBridge.nativeOnSurfaceDestroyed()
     }
 
@@ -163,6 +194,8 @@ class GimpSurfaceView @JvmOverloads constructor(
 
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             lastStylusEventTimeMs = SystemClock.uptimeMillis()
+            lastStylusX = x
+            lastStylusY = y
             val isEraser = (toolType == MotionEvent.TOOL_TYPE_ERASER)
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER -> {
@@ -177,6 +210,10 @@ class GimpSurfaceView @JvmOverloads constructor(
                     }
                     val (tx, ty) = extractTiltDegrees(event, 0)
                     GimpNativeBridge.nativeStylusMotion(x, y, 0f, tx, ty, timeMs)
+                    if (barrelButtonAction == GimpTabletPrefs.BARREL_PAN_MIDDLE &&
+                        (lastStylusButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+                        GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+                    }
                     syncStylusButtons(event.buttonState, timeMs)
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
@@ -228,7 +265,7 @@ class GimpSurfaceView @JvmOverloads constructor(
 
         // 3. Hardware Palm Rejection: suppress stray touches while pen is active or just lifted
         val now = SystemClock.uptimeMillis()
-        if (stylusInProximity || stylusIsDown || (now - lastStylusEventTimeMs) < PALM_COOLDOWN_MS) {
+        if (stylusInProximity || stylusIsDown || (now - lastStylusEventTimeMs) < palmCooldownMs) {
             cancelPendingSingleDown()
             if (singleTouchPointerActive) {
                 GimpNativeBridge.nativePointerButton(BTN_LEFT, false, timeMs)
@@ -319,10 +356,18 @@ class GimpSurfaceView @JvmOverloads constructor(
 
         val x = event.x / displayScale
         val y = event.y / displayScale
+        lastStylusX = x
+        lastStylusY = y
         val pressure = event.pressure.coerceIn(0.01f, 1.0f)
         val (tx, ty) = extractTiltDegrees(event, 0)
 
         syncStylusButtons(event.buttonState, timeMs)
+
+        if (barrelButtonAction == GimpTabletPrefs.BARREL_PAN_MIDDLE &&
+            (lastStylusButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+            GimpNativeBridge.nativePointerMotion(x, y, timeMs)
+            return
+        }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -359,7 +404,38 @@ class GimpSurfaceView @JvmOverloads constructor(
         val primaryNow = (buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
         val primaryPrev = (lastStylusButtons and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
         if (primaryNow != primaryPrev) {
-            GimpNativeBridge.nativeStylusButton(BTN_STYLUS, primaryNow, timeMs)
+            when (barrelButtonAction) {
+                GimpTabletPrefs.BARREL_PAN_MIDDLE -> {
+                    GimpNativeBridge.nativePointerMotion(lastStylusX, lastStylusY, timeMs)
+                    GimpNativeBridge.nativePointerButton(BTN_MIDDLE, primaryNow, timeMs)
+                }
+                GimpTabletPrefs.BARREL_RIGHT_CLICK -> {
+                    GimpNativeBridge.nativePointerMotion(lastStylusX, lastStylusY, timeMs)
+                    GimpNativeBridge.nativePointerButton(BTN_RIGHT, primaryNow, timeMs)
+                }
+                GimpTabletPrefs.BARREL_COLOR_PICKER -> {
+                    GimpNativeBridge.nativeKeyEvent(
+                        KeyEvent.KEYCODE_CTRL_LEFT,
+                        primaryNow,
+                        if (primaryNow) KeyEvent.META_CTRL_ON else 0,
+                        0,
+                        timeMs
+                    )
+                }
+                GimpTabletPrefs.BARREL_UNDO -> {
+                    if (primaryNow) {
+                        GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
+                    }
+                }
+                GimpTabletPrefs.BARREL_ERASER -> {
+                    if (primaryNow) {
+                        GimpNativeBridge.nativeSendShortcut('e'.code, ctrl = false, shift = true, alt = false)
+                    }
+                }
+                else -> {
+                    GimpNativeBridge.nativeStylusButton(BTN_STYLUS, primaryNow, timeMs)
+                }
+            }
         }
         val secondaryNow = (buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
         val secondaryPrev = (lastStylusButtons and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0
@@ -484,7 +560,8 @@ class GimpSurfaceView @JvmOverloads constructor(
                     if (gestureMoved) {
                         // Engage smooth 1:1 canvas rotation (Shift + Middle-drag around viewport center)
                         // when two fingers clearly twist without pinching.
-                        if (!rotateActive && abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG && scaleRatioDelta < 0.18f) {
+                        if (gestureRotateEnabled && !rotateActive &&
+                            abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG && scaleRatioDelta < 0.18f) {
                             if (middlePanPressed) {
                                 GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
                                 middlePanPressed = false
@@ -507,7 +584,7 @@ class GimpSurfaceView @JvmOverloads constructor(
                             val rx = cx + r * cos(curAngle.toDouble()).toFloat()
                             val ry = cy + r * sin(curAngle.toDouble()).toFloat()
                             GimpNativeBridge.nativePointerMotion(rx, ry, timeMs)
-                        } else {
+                        } else if (gesturePanZoomEnabled) {
                             val logicalX = midX / displayScale
                             val logicalY = midY / displayScale
 
@@ -559,9 +636,15 @@ class GimpSurfaceView @JvmOverloads constructor(
                 val duration = SystemClock.uptimeMillis() - gestureStartTimeMs
                 if (!gestureMoved && duration <= TAP_MAX_DURATION_MS) {
                     when (maxFingerCount) {
-                        2 -> GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
-                        3 -> GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
-                        4 -> GimpNativeBridge.nativeSendShortcut('\t'.code, ctrl = false, shift = false, alt = false)
+                        2 -> if (gestureTapUndoRedoEnabled) {
+                            GimpNativeBridge.nativeSendShortcut('z'.code, ctrl = true, shift = false, alt = false)
+                        }
+                        3 -> if (gestureTapUndoRedoEnabled) {
+                            GimpNativeBridge.nativeSendShortcut('y'.code, ctrl = true, shift = false, alt = false)
+                        }
+                        4 -> if (gestureFourFingerCanvasEnabled) {
+                            GimpNativeBridge.nativeSendShortcut('\t'.code, ctrl = false, shift = false, alt = false)
+                        }
                     }
                 }
                 multiTouchActive = false

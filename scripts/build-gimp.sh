@@ -43,7 +43,7 @@ MESON_ARGS=(
     -Dalsa=disabled
     -Dappdata-test=disabled
     -Dbash-completion=disabled
-    -Dcairo-pdf=disabled
+    -Dcairo-pdf=enabled
     -Dfits=disabled
     -Dghostscript=disabled
     -Dgudev=disabled
@@ -122,12 +122,21 @@ done
 # 5. Copy GIMP main executable as libgimp_main.so (Android 16 nativeLibraryDir exec rule)
 cp -L "$GIMP_STAGE/bin/gimp-3.2" "$JNILIBS_DIR/libgimp_main.so"
 
-# 6. Copy core GIMP file & filter plug-ins as libgimp_plugin_<name>.so
+# 6. Copy core GIMP file, animation, metadata & creative filter plug-ins as libgimp_plugin_<name>.so
 CORE_PLUGINS=(
+    # Image & document formats
     file-png file-jpeg file-webp file-tiff file-psd file-bmp file-gif-load file-gif-export
-    file-svg file-tga file-ico file-dds file-pnm file-compressor file-gbr file-gih file-pat
-    file-raw-data metadata selection-to-path compose decompose align-layers crop-zealous
-    gradient-map wavelet-decompose script-fu
+    file-svg file-pdf-export file-tga file-ico file-icns file-dds file-pnm file-fli file-sgi
+    file-cel file-csource file-compressor file-gbr file-gih file-pat file-raw-data
+    # Metadata, tools, animation & scripting
+    metadata-editor metadata-viewer selection-to-path compose decompose align-layers crop-zealous
+    animation-optimize animation-play plugin-browser procedure-browser unit-editor script-fu
+    # Built-in creative & photo filters
+    gradient-map wavelet-decompose contrast-retinex sample-colorize colormap-remap smooth-palette
+    border-average despeckle destripe nl-filter hot depth-merge curve-bend warp lighting
+    map-object pagecurl sparkle sphere-designer van-gogh-lic flame fractal-explorer gfig
+    gimpressionist gradient-flare ifs-compose jigsaw blinds checkerboard tile tile-small
+    qbist cml-explorer
 )
 for p in "${CORE_PLUGINS[@]}"; do
     bin="$GIMP_STAGE/lib/gimp/3.0/plug-ins/$p/$p"

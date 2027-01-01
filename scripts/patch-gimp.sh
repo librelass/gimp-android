@@ -82,9 +82,9 @@ if have_poppler
   }
 endif
 
-if cairopdf.found() and have_poppler
+if cairopdf.found()
   common_plugins_list += { 'name': 'file-pdf-export',
-    'deps': [ poppler, cairopdf ],
+    'deps': [ cairopdf ],
   }
 endif"""
 )

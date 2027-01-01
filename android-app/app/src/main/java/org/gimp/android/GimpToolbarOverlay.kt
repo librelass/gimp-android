@@ -24,14 +24,24 @@ class GimpToolbarOverlay(
     context: Context,
     private val onOpenFile: () -> Unit,
     private val onExportFile: () -> Unit,
+    private val onShareFile: () -> Unit,
+    private val onOpenSettings: () -> Unit,
     private val onToggleKeyboard: () -> Unit,
     private val onToggleStylusOnly: (Boolean) -> Unit
 ) : LinearLayout(context) {
 
     private val buttonsContainer: LinearLayout
     private val handleBtn: TextView
+    private lateinit var penChip: TextView
     private var expanded = false
     private var stylusOnly = false
+
+    fun syncStylusOnlyState(enabled: Boolean) {
+        stylusOnly = enabled
+        if (::penChip.isInitialized) {
+            styleChip(penChip, enabled)
+        }
+    }
 
     private var ctrlLocked = false
     private var shiftLocked = false
@@ -99,12 +109,13 @@ class GimpToolbarOverlay(
                 toggleModifier(KeyEvent.KEYCODE_SPACE, spaceLocked, v as TextView)
             }
         ))
+        penChip = makeChip("Pen") { v ->
+            stylusOnly = !stylusOnly
+            onToggleStylusOnly(stylusOnly)
+            styleChip(v as TextView, stylusOnly)
+        }
         buttonsContainer.addView(makeRow(
-            makeChip("Pen") { v ->
-                stylusOnly = !stylusOnly
-                onToggleStylusOnly(stylusOnly)
-                styleChip(v as TextView, stylusOnly)
-            },
+            penChip,
             makeChip("Canvas") {
                 GimpNativeBridge.nativeSendShortcut('\t'.code, ctrl = false, shift = false, alt = false)
             }
@@ -134,6 +145,10 @@ class GimpToolbarOverlay(
         buttonsContainer.addView(makeRow(
             makeChip("Open") { onOpenFile() },
             makeChip("Export") { onExportFile() }
+        ))
+        buttonsContainer.addView(makeRow(
+            makeChip("Share") { onShareFile() },
+            makeChip("Settings") { onOpenSettings() }
         ))
 
         post {
