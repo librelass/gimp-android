@@ -253,9 +253,10 @@ static bool parseParamDecl(const std::string &decl, FilterParam &out) {
         out.resetToDefault();
         return true;
     }
-    if (typeName == "text") {
+    if (typeName == "text" || typeName == "file" || typeName == "folder") {
         out.kind = ParamKind::Text;
-        if (args.size() >= 2 && !args[0].empty() && std::isdigit(static_cast<unsigned char>(args[0][0]))) {
+        if (typeName == "text" && args.size() >= 2 && !args[0].empty() &&
+            std::isdigit(static_cast<unsigned char>(args[0][0]))) {
             out.textVal = unquote(args[1]);
         } else if (!args.empty()) {
             out.textVal = unquote(args[0]);
@@ -263,7 +264,13 @@ static bool parseParamDecl(const std::string &decl, FilterParam &out) {
         out.resetToDefault();
         return true;
     }
-    if (typeName == "value") {
+    if (typeName == "button") {
+        out.kind = ParamKind::Value;
+        out.rawValue = "0";
+        out.resetToDefault();
+        return true;
+    }
+    if (typeName == "value" || typeName == "const") {
         out.kind = ParamKind::Value;
         out.rawValue = trim(inner);
         out.resetToDefault();
@@ -296,7 +303,7 @@ static bool parseParamDecl(const std::string &decl, FilterParam &out) {
 static std::vector<GmicFilter> parseGmicGuiFilters() {
     std::vector<GmicFilter> filters;
     const gmic_image<char> &stdlibImg = gmic::decompress_stdlib();
-    if (!stdlibImg._data || stdlibImg._width == 0 && stdlibImg._height == 0) {
+    if (!stdlibImg._data || stdlibImg._width == 0 || stdlibImg._height == 0) {
         return filters;
     }
     const size_t totalLen = static_cast<size_t>(stdlibImg._width) * static_cast<size_t>(stdlibImg._height);
@@ -538,6 +545,7 @@ struct GmicDialogState {
     int selectedFilterIdx = -1;
     bool splitPreview = true;
     bool updatingWidgets = false;
+    bool dirtySinceApply = true;
     guint previewTimerId = 0;
 
     std::unique_ptr<gmic> gmicEngine;
@@ -641,6 +649,9 @@ static gboolean doPreviewUpdate(gpointer userData) {
         return G_SOURCE_REMOVE;
     }
 
+    gtk_label_set_text(GTK_LABEL(st->statusLabel), "Rendering preview...");
+    while (gtk_events_pending()) gtk_main_iteration();
+
     std::vector<float> filtered;
     std::string err;
     if (runGmicOnRgba(st, cmd, st->origPreviewRgba, st->prevW, st->prevH, 4, filtered, err)) {
@@ -668,6 +679,7 @@ static void syncCommandFromFilter(GmicDialogState *st) {
     st->updatingWidgets = true;
     gtk_entry_set_text(GTK_ENTRY(st->cmdEntry), cmd.c_str());
     st->updatingWidgets = false;
+    st->dirtySinceApply = true;
     schedulePreviewUpdate(st, 180);
 }
 
@@ -895,6 +907,8 @@ static bool applyCurrentCommandToDrawable(GmicDialogState *st) {
 
     gimp_progress_init("Applying G'MIC filter...");
     gimp_progress_pulse();
+    gtk_label_set_text(GTK_LABEL(st->statusLabel), "Applying G'MIC filter to layer...");
+    while (gtk_events_pending()) gtk_main_iteration();
 
     GeglBuffer *srcBuf = gimp_drawable_get_buffer(st->drawable);
     GeglBuffer *dstBuf = gimp_drawable_get_shadow_buffer(st->drawable);
@@ -916,6 +930,7 @@ static bool applyCurrentCommandToDrawable(GmicDialogState *st) {
         gimp_drawable_update(st->drawable, 0, 0, st->fullW, st->fullH);
         gimp_image_undo_group_end(st->image);
         gimp_displays_flush();
+        st->dirtySinceApply = false;
         gtk_label_set_text(GTK_LABEL(st->statusLabel), "Filter applied to layer.");
     } else {
         GtkWidget *errDlg = gtk_message_dialog_new(
@@ -981,7 +996,7 @@ static gboolean runGmicDialog(GimpImage *image, GimpDrawable *drawable) {
 
     // 1. Left column: Search + Category/Filter Tree
     GtkWidget *leftVbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_size_request(leftVbox, 240, -1);
+    gtk_widget_set_size_request(leftVbox, 215, -1);
     st.searchEntry = gtk_search_entry_new();
     std::string placeholder = "Search " + std::to_string(st.filters.size()) + " G'MIC filters...";
     gtk_entry_set_placeholder_text(GTK_ENTRY(st.searchEntry), placeholder.c_str());
@@ -1051,7 +1066,7 @@ static gboolean runGmicDialog(GimpImage *image, GimpDrawable *drawable) {
 
     // 3. Right column: Dynamic Parameter Controls
     GtkWidget *rightVbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_size_request(rightVbox, 260, -1);
+    gtk_widget_set_size_request(rightVbox, 235, -1);
     st.filterTitleLabel = gtk_label_new("Parameters");
     gtk_label_set_xalign(GTK_LABEL(st.filterTitleLabel), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(st.filterTitleLabel), PANGO_ELLIPSIZE_END);
@@ -1070,6 +1085,12 @@ static gboolean runGmicDialog(GimpImage *image, GimpDrawable *drawable) {
     gtk_box_pack_start(GTK_BOX(cmdRow), gtk_label_new("G'MIC Command:"), FALSE, FALSE, 0);
     st.cmdEntry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(st.cmdEntry), "e.g. fx_rodilius 10,10,300,5,30,0,1,0");
+    g_signal_connect(st.cmdEntry, "changed", G_CALLBACK(+[](GtkEditable *, gpointer data) {
+        auto *s = static_cast<GmicDialogState *>(data);
+        if (!s->updatingWidgets) {
+            s->dirtySinceApply = true;
+        }
+    }), &st);
     g_signal_connect(st.cmdEntry, "activate", G_CALLBACK(+[](GtkEntry *, gpointer data) {
         schedulePreviewUpdate(static_cast<GmicDialogState *>(data), 10);
     }), &st);
@@ -1090,8 +1111,10 @@ static gboolean runGmicDialog(GimpImage *image, GimpDrawable *drawable) {
                 renderPreviewPixbuf(&st, st.origPreviewRgba);
             }
         } else if (resp == GTK_RESPONSE_OK) {
-            if (applyCurrentCommandToDrawable(&st)) {
-                applied = TRUE;
+            if (st.dirtySinceApply || !applied) {
+                if (applyCurrentCommandToDrawable(&st)) {
+                    applied = TRUE;
+                }
             }
             break;
         } else {

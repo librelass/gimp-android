@@ -62,6 +62,7 @@ object GimpNativeBridge {
     external fun nativePopOutgoingClipboardText(): String?
     external fun nativeGetStatusSummary(): String
     external fun nativeHasWaylandFrame(): Boolean
+    external fun nativeHasOpenPopupOrDialog(): Boolean
     external fun nativeHasClientExited(): Boolean
     external fun nativeLastClientExitCode(): Int
     external fun nativeGetDiagnosticLogs(): String

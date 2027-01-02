@@ -96,6 +96,23 @@ uint32_t androidKeyCodeToEvdev(int key) {
         case AKEYCODE_FORWARD_DEL: return 111;
         case AKEYCODE_META_LEFT: return 125;
         case AKEYCODE_META_RIGHT: return 126;
+        // Numpad & symbol keycodes sent by Android soft/Bluetooth keyboards
+        case AKEYCODE_NUMPAD_0: return 11;
+        case AKEYCODE_NUMPAD_1: return 2;
+        case AKEYCODE_NUMPAD_2: return 3;
+        case AKEYCODE_NUMPAD_3: return 4;
+        case AKEYCODE_NUMPAD_4: return 5;
+        case AKEYCODE_NUMPAD_5: return 6;
+        case AKEYCODE_NUMPAD_6: return 7;
+        case AKEYCODE_NUMPAD_7: return 8;
+        case AKEYCODE_NUMPAD_8: return 9;
+        case AKEYCODE_NUMPAD_9: return 10;
+        case AKEYCODE_NUMPAD_ENTER: return 28;
+        case AKEYCODE_NUMPAD_SUBTRACT: return 12;
+        case AKEYCODE_NUMPAD_DOT: return 52;
+        case AKEYCODE_NUMPAD_COMMA: return 51;
+        case AKEYCODE_NUMPAD_DIVIDE: return 53;
+        case AKEYCODE_NUMPAD_EQUALS: return 13;
         default: return 0;
     }
 }

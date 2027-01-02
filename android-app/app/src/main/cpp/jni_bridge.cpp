@@ -321,6 +321,11 @@ Java_org_gimp_android_GimpNativeBridge_nativeHasWaylandFrame(JNIEnv *, jobject) 
 }
 
 JNIEXPORT jboolean JNICALL
+Java_org_gimp_android_GimpNativeBridge_nativeHasOpenPopupOrDialog(JNIEnv *, jobject) {
+    return (gCompositor && gCompositor->hasOpenPopupOrDialog()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_org_gimp_android_GimpNativeBridge_nativeHasClientExited(JNIEnv *, jobject) {
     return (gCompositor && gCompositor->hasClientExited()) ? JNI_TRUE : JNI_FALSE;
 }

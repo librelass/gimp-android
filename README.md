@@ -4,7 +4,7 @@ A standalone native Android `.apk` port of **GIMP 3.2.8** for `arm64-v8a` tablet
 
 > **Disclaimer:** This is an independent, unofficial community port and is not affiliated with or endorsed by the official GIMP project.
 
-**[Download Latest APK (`v3.2.8-android-beta6`)](https://github.com/librelass/gimp-android/releases/latest)** | **[All Releases](https://github.com/librelass/gimp-android/releases)**
+**[Download Latest APK (`v3.2.8-android-beta7`)](https://github.com/librelass/gimp-android/releases/latest)** | **[All Releases](https://github.com/librelass/gimp-android/releases)**
 
 Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 3.2.8**, **GTK 3 (Wayland)**, **GEGL**, **babl**, **MyPaint brushes**, **Adwaita symbolic icons**, **Script-Fu**, **G'MIC** (442 filters via `libgmic`), **Resynthesizer 3.0.2** (Heal Selection, Uncrop, Map Style, Render Texture), **Fourier** (FFT Forward/Inverse via `libfftw3`), and **73 native `arm64-v8a` plug-ins** inside one ~41 MB Android app, backed by an in-app native Wayland compositor and OpenGL ES 3.2 renderer.
 
@@ -44,7 +44,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
   - **4-finger tap:** Canvas-Only Mode (`Tab` to hide/show all docks)
   - **65 ms finger disambiguation:** Prevents stray brush dots when placing multiple fingers for gestures while keeping 0 ms delay for active stylus strokes.
 - **Draggable 2-column floating quick bar (`☰`):** Starts collapsed, remembers its dragged position across launches, and expands to **Undo / Redo**, sticky **Ctrl / Shift / Alt / Pan**, **Pen (Stylus-Only)**, **Canvas (`Tab`)**, **Size - / +**, **Fit**, **Swap Colors (`X`)**, **Soft Keyboard**, **Save**, **Open / Export**, **Share**, and **Settings**.
-- **Android 16 ready:** 16 KB ELF page alignment across all 231 bundled `arm64-v8a` shared libraries, official GIMP 3.2 macOS-style white-card adaptive + Material You monochrome launcher icon, two-way Android/GIMP text clipboard sync, **Share-to-GIMP** (`ACTION_SEND`) and **1-tap Share-from-GIMP** (`FileProvider`), wider `260px` default tablet Tool Options layout, and clean exit on **File -> Quit** or Android Back gesture (with GIMP's unsaved-changes prompt).
+- **Android 16 ready:** 16 KB ELF page alignment across all 231 bundled `arm64-v8a` shared libraries, official GIMP 3.2 macOS-style white-card adaptive + Material You monochrome launcher icon, draggable floating dialogs, two-way Android/GIMP text clipboard sync, **Share-to-GIMP** (`ACTION_SEND`) and **1-tap Share-from-GIMP** (`FileProvider`), wider `300px` default tablet Tool Options layout, and smart Android Back (`Escape` on open menus/dialogs, `Ctrl+Q` on the main window).
 - **Supported image & document formats:** `XCF`, `PNG`, `JPEG`, `WebP`, `HEIC / HEIF / AVIF` (hardware-decoded on import via Android `ImageDecoder`), `PDF` (export via Cairo PDF), `TIFF`, `PSD`, `BMP`, `GIF`, `SVG`, `ICO`, `ICNS`, `FLI`, `SGI`, `DDS`, `TGA`, `PNM`, plus GIMP brushes and patterns.
 
 ## Tested Hardware
@@ -54,7 +54,7 @@ Inspired by Krita's standalone Android APK, this project bundles genuine **GIMP 
 1. Download `GIMP-3.2.8-android-arm64-tablet.apk` from [**Latest Release**](https://github.com/librelass/gimp-android/releases/latest).
 2. Install the `.apk` on your Android `arm64-v8a` tablet (or run `adb install -r GIMP-3.2.8-android-arm64-tablet.apk`).
 3. First launch unpacks bundled themes, brushes, icons, and indexes plug-ins (~10-15 seconds once); subsequent launches are much faster.
-4. If upgrading from an early beta (`beta2`-`beta4`), open **`☰ -> Settings -> Reset GIMP Workspace Layout`** once (then quit and reopen GIMP) to apply the wider `260px` tablet Tool Options dock.
+4. If upgrading from an early beta (`beta2`-`beta6`), open **`☰ -> Settings -> Reset GIMP Workspace Layout`** once (then quit and reopen GIMP) to apply the wider `300px` tablet Tool Options dock.
 
 ### Opening, Exporting & Sharing Files on Android
 - Tap **`☰ -> Open`** (or use Android **Open with** / **Share -> GIMP 3.2** from Gallery, Chrome, or Files) to import a file into `workspace/` without overwriting existing files and open it directly inside the running GIMP window. Modern **HEIC / HEIF / AVIF** photos are hardware-decoded automatically on import.

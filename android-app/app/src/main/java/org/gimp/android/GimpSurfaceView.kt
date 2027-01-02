@@ -108,6 +108,7 @@ class GimpSurfaceView @JvmOverloads constructor(
     private var gestureMoved = false
     private var middlePanPressed = false
     private var rotateActive = false
+    private var zoomActive = false
     private var zoomAccumulator = 0f
 
     // Track single-finger pointer emulation with short multi-touch disambiguation window
@@ -246,6 +247,8 @@ class GimpSurfaceView @JvmOverloads constructor(
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     if (!stylusIsDown) {
+                        // Release any held barrel button action (Pan / Right-Click / Ctrl) on lift-off
+                        syncStylusButtons(0, timeMs)
                         stylusInProximity = false
                         GimpNativeBridge.nativeStylusProximityOut(timeMs)
                     }
@@ -277,13 +280,24 @@ class GimpSurfaceView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val timeMs = event.eventTime.toInt()
-        val toolType0 = event.getToolType(0)
 
-        // 1. Active Stylus (Lenovo Tab Pen / USI / MPP)
-        if (toolType0 == MotionEvent.TOOL_TYPE_STYLUS || toolType0 == MotionEvent.TOOL_TYPE_ERASER) {
-            handleStylusEvent(event, toolType0 == MotionEvent.TOOL_TYPE_ERASER)
+        // 1. Scan ALL pointers for Active Stylus (Lenovo Pen / USI / MPP) so resting a palm
+        //    on screen first (pointer 0) before touching down with the pen (pointer 1) still draws!
+        var stylusIdx = -1
+        for (i in 0 until event.pointerCount) {
+            val tt = event.getToolType(i)
+            if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
+                stylusIdx = i
+                break
+            }
+        }
+        if (stylusIdx >= 0) {
+            cancelActiveMultiTouch(timeMs)
+            handleStylusEvent(event, stylusIdx, event.getToolType(stylusIdx) == MotionEvent.TOOL_TYPE_ERASER)
             return true
         }
+
+        val toolType0 = event.getToolType(0)
 
         // 2. Hardware Mouse / Trackpad (Lenovo Keyboard Cover)
         if (toolType0 == MotionEvent.TOOL_TYPE_MOUSE) {
@@ -371,7 +385,20 @@ class GimpSurfaceView @JvmOverloads constructor(
         return true
     }
 
-    private fun handleStylusEvent(event: MotionEvent, isEraser: Boolean) {
+    private fun cancelActiveMultiTouch(timeMs: Int) {
+        if (!multiTouchActive) return
+        endActiveRotate(timeMs)
+        if (middlePanPressed) {
+            GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
+            middlePanPressed = false
+        }
+        multiTouchActive = false
+        zoomActive = false
+        maxFingerCount = 0
+    }
+
+    private fun handleStylusEvent(event: MotionEvent, stylusIdx: Int, isEraser: Boolean) {
+        val action = event.actionMasked
         val timeMs = event.eventTime.toInt()
         lastStylusEventTimeMs = SystemClock.uptimeMillis()
 
@@ -382,12 +409,12 @@ class GimpSurfaceView @JvmOverloads constructor(
             singleTouchPointerActive = false
         }
 
-        val x = event.x / displayScale
-        val y = event.y / displayScale
+        val x = event.getX(stylusIdx) / displayScale
+        val y = event.getY(stylusIdx) / displayScale
         lastStylusX = x
         lastStylusY = y
-        val pressure = event.pressure.coerceIn(0.01f, 1.0f)
-        val (tx, ty) = extractTiltDegrees(event, 0)
+        val pressure = event.getPressure(stylusIdx).coerceIn(0.01f, 1.0f)
+        val (tx, ty) = extractTiltDegrees(event, stylusIdx)
 
         syncStylusButtons(event.buttonState, timeMs)
 
@@ -397,8 +424,13 @@ class GimpSurfaceView @JvmOverloads constructor(
             return
         }
 
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
+        val isStylusPointerAction = (action == MotionEvent.ACTION_DOWN ||
+            action == MotionEvent.ACTION_UP ||
+            action == MotionEvent.ACTION_CANCEL ||
+            event.actionIndex == stylusIdx)
+
+        when {
+            (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && isStylusPointerAction -> {
                 requestFocus()
                 requestUnbufferedDispatch(event)
                 if (!stylusInProximity) {
@@ -408,7 +440,16 @@ class GimpSurfaceView @JvmOverloads constructor(
                 stylusIsDown = true
                 GimpNativeBridge.nativeStylusDown(x, y, pressure, tx, ty, timeMs)
             }
-            MotionEvent.ACTION_MOVE -> {
+            action == MotionEvent.ACTION_MOVE -> {
+                if (!stylusIsDown) {
+                    // Edge case: stylus entered mid-gesture while palm was already touching
+                    if (!stylusInProximity) {
+                        stylusInProximity = true
+                        GimpNativeBridge.nativeStylusProximityIn(isEraser, x, y, timeMs)
+                    }
+                    stylusIsDown = true
+                    GimpNativeBridge.nativeStylusDown(x, y, pressure, tx, ty, timeMs)
+                }
                 // Deliver all historical + current stylus samples in ONE JNI call & ONE wakeup
                 val historySize = event.historySize
                 val total = historySize + 1
@@ -422,10 +463,10 @@ class GimpSurfaceView @JvmOverloads constructor(
                     val invScale = 1f / displayScale
                     for (h in 0 until historySize) {
                         val base = h * 5
-                        val (htx, hty) = extractHistoricalTiltDegrees(event, 0, h)
-                        stylusBatchFloats[base] = event.getHistoricalX(0, h) * invScale
-                        stylusBatchFloats[base + 1] = event.getHistoricalY(0, h) * invScale
-                        stylusBatchFloats[base + 2] = event.getHistoricalPressure(0, h).coerceIn(0.01f, 1.0f)
+                        val (htx, hty) = extractHistoricalTiltDegrees(event, stylusIdx, h)
+                        stylusBatchFloats[base] = event.getHistoricalX(stylusIdx, h) * invScale
+                        stylusBatchFloats[base + 1] = event.getHistoricalY(stylusIdx, h) * invScale
+                        stylusBatchFloats[base + 2] = event.getHistoricalPressure(stylusIdx, h).coerceIn(0.01f, 1.0f)
                         stylusBatchFloats[base + 3] = htx
                         stylusBatchFloats[base + 4] = hty
                         stylusBatchTimes[h] = event.getHistoricalEventTime(h).toInt()
@@ -440,10 +481,13 @@ class GimpSurfaceView @JvmOverloads constructor(
                     GimpNativeBridge.nativeStylusMotionBatch(stylusBatchFloats, stylusBatchTimes, total)
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_CANCEL) && isStylusPointerAction -> {
                 GimpNativeBridge.nativeStylusMotion(x, y, 0f, tx, ty, timeMs)
                 GimpNativeBridge.nativeStylusUp(timeMs)
                 stylusIsDown = false
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    syncStylusButtons(0, timeMs)
+                }
             }
         }
     }
@@ -569,6 +613,7 @@ class GimpSurfaceView @JvmOverloads constructor(
             gestureMoved = false
             middlePanPressed = false
             rotateActive = false
+            zoomActive = false
             zoomAccumulator = 0f
 
             val midX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -599,17 +644,18 @@ class GimpSurfaceView @JvmOverloads constructor(
 
                     val totalMove = hypot(midX - gestureStartMidX, midY - gestureStartMidY)
                     val spanDelta = span - prevSpan
+                    val totalSpanDelta = abs(span - gestureStartSpan)
                     val angleDiffDeg = normalizeAngleDeltaDeg(curAngle - gestureStartAngle)
                     val scaleRatioDelta = abs(span / gestureStartSpan - 1f)
 
-                    if (!gestureMoved && (totalMove > TAP_MAX_SLOP_PX || abs(spanDelta) > 20f || abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG)) {
+                    if (!gestureMoved && (totalMove > TAP_MAX_SLOP_PX || totalSpanDelta > 20f || abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG)) {
                         gestureMoved = true
                     }
 
                     if (gestureMoved) {
                         // Engage smooth 1:1 canvas rotation (Shift + Middle-drag around viewport center)
-                        // when two fingers clearly twist without pinching.
-                        if (gestureRotateEnabled && !rotateActive &&
+                        // when two fingers clearly twist without actively pinching/zooming.
+                        if (gestureRotateEnabled && !rotateActive && !zoomActive &&
                             abs(angleDiffDeg) > ROTATE_ACTIVATION_DEG && scaleRatioDelta < 0.18f) {
                             if (middlePanPressed) {
                                 GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
@@ -640,6 +686,7 @@ class GimpSurfaceView @JvmOverloads constructor(
                             // Pinch-to-zoom -> Ctrl + vertical scroll at midpoint
                             zoomAccumulator += spanDelta
                             if (abs(zoomAccumulator) > ZOOM_STEP_PX) {
+                                zoomActive = true
                                 if (middlePanPressed) {
                                     GimpNativeBridge.nativePointerButton(BTN_MIDDLE, false, timeMs)
                                     middlePanPressed = false
@@ -697,6 +744,7 @@ class GimpSurfaceView @JvmOverloads constructor(
                     }
                 }
                 multiTouchActive = false
+                zoomActive = false
                 maxFingerCount = 0
             }
         }

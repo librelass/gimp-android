@@ -79,6 +79,8 @@ public:
     bool hasClientExited() const { return launcher_.hasExited(); }
     int lastClientExitCode() const { return launcher_.lastExitCode(); }
     bool hasWaylandFrame() const { return hasWaylandFrame_.load(); }
+    bool hasOpenPopupOrDialog() const { return hasOverlaySurface_.load(); }
+    void setHasOverlaySurface(bool v) { hasOverlaySurface_.store(v); }
     bool openFileInClient(const std::string &filePath);
     void requestSaveAndPause();
 
@@ -109,6 +111,7 @@ private:
     std::atomic<bool> waylandActive_{false};
     std::atomic<bool> hasWaylandClients_{false};
     std::atomic<bool> hasWaylandFrame_{false};
+    std::atomic<bool> hasOverlaySurface_{false};
     std::atomic<int> refreshRateMhz_{60000};
 
     // Wayland startup readiness handshake (ensures socket w0 is bound before launching GIMP)

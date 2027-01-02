@@ -78,8 +78,8 @@ object GimpAssetExtractor {
 
     /**
      * Writes a clean tablet-first single-window GIMP session layout with a wider left
-     * Tool Options dock (260px) so slider labels (Size, Aspect Ratio, Angle, Spacing,
-     * Hardness, Force) never clip on landscape tablets.
+     * Tool Options dock (300px) so dual spinbuttons (Position/Size) and slider labels
+     * (Size, Aspect Ratio, Angle, Spacing, Hardness, Force) never clip on landscape tablets.
      */
     fun writeDefaultTabletSessionRc(gimpConfigDir: File, force: Boolean) {
         gimpConfigDir.mkdirs()
@@ -98,8 +98,8 @@ object GimpAssetExtractor {
                 (size 1280 800)
                 (open-on-exit)
                 (aux-info
-                    (left-docks-width "260")
-                    (right-docks-width "260")
+                    (left-docks-width "300")
+                    (right-docks-width "270")
                     (maximized "yes"))
                 (gimp-toolbox
                     (side left)
@@ -340,6 +340,11 @@ object GimpAssetExtractor {
                 }
                 GimpSpinScale, spinbutton {
                     min-height: 24px;
+                }
+                spinbutton button {
+                    min-width: 22px;
+                    min-height: 22px;
+                    padding: 1px 4px;
                 }
                 GimpSpinScale entry {
                     padding: 1px 4px;

@@ -13,8 +13,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -29,6 +31,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -148,8 +151,8 @@ class GimpActivity : AppCompatActivity() {
                 val target = sourceFile ?: GimpSafBridge.findLatestWorkspaceFile(workspaceDir)
                 val ok = target != null && GimpSafBridge.exportFileToUri(this, target, uri)
                 runOnUiThread {
-                    if (ok && target != null) {
-                        Toast.makeText(this, "Exported ${target.name}", Toast.LENGTH_SHORT).show()
+                    if (ok) {
+                        Toast.makeText(this, "Exported ${target!!.name}", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(
                             this,
@@ -402,8 +405,15 @@ class GimpActivity : AppCompatActivity() {
                     GimpNativeBridge.nativeIsClientRunning() &&
                     GimpNativeBridge.nativeHasWaylandFrame()
                 ) {
-                    // Forward Ctrl+Q so GIMP prompts to save unsaved changes, or exits cleanly to close the app
-                    GimpNativeBridge.nativeSendShortcut('q'.code, ctrl = true, shift = false, alt = false)
+                    if (GimpNativeBridge.nativeHasOpenPopupOrDialog()) {
+                        // Close open menus or modal dialogs first (Escape), just like native Android Back
+                        val now = SystemClock.uptimeMillis().toInt()
+                        GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_ESCAPE, true, 0, 0, now)
+                        GimpNativeBridge.nativeKeyEvent(KeyEvent.KEYCODE_ESCAPE, false, 0, 0, now + 1)
+                    } else {
+                        // On main GIMP window: forward Ctrl+Q so GIMP prompts to save unsaved changes or exits cleanly
+                        GimpNativeBridge.nativeSendShortcut('q'.code, ctrl = true, shift = false, alt = false)
+                    }
                 } else {
                     finishAndRemoveTask()
                 }
@@ -523,17 +533,15 @@ class GimpActivity : AppCompatActivity() {
         }
     }
 
-    private var softKeyboardVisible = false
-
     private fun toggleSoftKeyboard() {
         surfaceView.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        if (softKeyboardVisible) {
+        val isVisible = ViewCompat.getRootWindowInsets(surfaceView)
+            ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        if (isVisible) {
             imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
-            softKeyboardVisible = false
         } else {
             imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
-            softKeyboardVisible = true
         }
     }
 

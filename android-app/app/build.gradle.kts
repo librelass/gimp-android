@@ -10,8 +10,8 @@ android {
         applicationId = "org.gimp.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 12
-        versionName = "3.2.8-android-beta6"
+        versionCode = 13
+        versionName = "3.2.8-android-beta7"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -66,7 +66,7 @@ android {
 
     packaging {
         jniLibs {
-            // Required on Android 10–16 so libgimp_main.so and libgimp_plugin_*.so
+            // Required on Android 10-16 so libgimp_main.so and libgimp_plugin_*.so
             // are extracted into ApplicationInfo.nativeLibraryDir with exec permissions.
             useLegacyPackaging = true
             // Both jniLibs/arm64-v8a and CMake supply identical copies of these two shared libs.

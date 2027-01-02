@@ -55,6 +55,18 @@ struct XdgPositionerState {
     int32_t offsetY = 0;
 };
 
+struct RegionOp {
+    bool add = true;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t w = 0;
+    int32_t h = 0;
+};
+
+struct WlRegionState {
+    std::vector<RegionOp> ops;
+};
+
 struct WlSurfaceState {
     uint64_t id = 0;
     wl_resource *resource = nullptr;
@@ -65,6 +77,9 @@ struct WlSurfaceState {
     bool hasPendingBuffer = false;
     int32_t pendingScale = 1;
     std::vector<wl_resource *> pendingFrameCallbacks;
+    bool pendingInputRegionSet = false;
+    bool pendingHasInputRegion = false;
+    std::vector<RegionOp> pendingInputRegionOps;
 
     // Damage tracking (surface coords & buffer coords) for fast partial GPU uploads
     PixelRect pendingSurfDmg;
@@ -76,6 +91,8 @@ struct WlSurfaceState {
     int32_t texH = 0;
     bool isOpaque = false;
     bool mapped = false;
+    bool hasInputRegion = false;
+    std::vector<RegionOp> inputRegionOps;
     std::shared_ptr<SurfacePixelStore> store = std::make_shared<SurfacePixelStore>();
     std::vector<wl_resource *> activeFrameCallbacks;
 
@@ -92,12 +109,16 @@ struct WlSurfaceState {
     bool initialConfigureSent = false;
     bool dialogClamped = false;
     bool isDialog = false;
+    bool userMoved = false;
     bool hasPopupGrab = false;
     std::string title;
 
-    // Logical screen position (relative to parent if popup/subsurface, or absolute if toplevel)
+    // Logical screen position (relative to parent if subsurface, or absolute if toplevel)
     int32_t x = 0;
     int32_t y = 0;
+    // For xdg_popup: configured offset relative to parent's window geometry (geomX, geomY)
+    int32_t popupRelGeomX = 0;
+    int32_t popupRelGeomY = 0;
     int32_t geomX = 0;
     int32_t geomY = 0;
     int32_t geomW = 0;
@@ -112,12 +133,30 @@ struct WlSurfaceState {
         if (hasGeom && geomH > 0) return geomH;
         return bufferScale > 0 ? (texH / bufferScale) : texH;
     }
+    bool acceptsInputAt(float lx, float ly) const {
+        if (!hasInputRegion) return true;
+        bool inside = false;
+        for (const auto &op : inputRegionOps) {
+            if (lx >= static_cast<float>(op.x) &&
+                lx < static_cast<float>(op.x) + static_cast<float>(op.w) &&
+                ly >= static_cast<float>(op.y) &&
+                ly < static_cast<float>(op.y) + static_cast<float>(op.h)) {
+                inside = op.add;
+            }
+        }
+        return inside;
+    }
     void absolutePos(float &outX, float &outY) const {
         if (parent) {
             float px = 0.f, py = 0.f;
             parent->absolutePos(px, py);
-            outX = px + static_cast<float>(x);
-            outY = py + static_cast<float>(y);
+            if (role == Role::Popup) {
+                outX = px + static_cast<float>(parent->geomX + popupRelGeomX - geomX);
+                outY = py + static_cast<float>(parent->geomY + popupRelGeomY - geomY);
+            } else {
+                outX = px + static_cast<float>(x);
+                outY = py + static_cast<float>(y);
+            }
         } else {
             outX = static_cast<float>(x);
             outY = static_cast<float>(y);
@@ -198,12 +237,18 @@ struct WaylandCompositor::WaylandState {
     WlSurfaceState *keyboardFocus = nullptr;
     WlSurfaceState *stylusFocus = nullptr;
     WlSurfaceState *cursorSurface = nullptr;
+    WlSurfaceState *movingSurface = nullptr;
+    float moveOffsetX = 0.f;
+    float moveOffsetY = 0.f;
     int32_t cursorHotspotX = 0;
     int32_t cursorHotspotY = 0;
     bool cursorVisible = false;
     bool stylusEraserActive = false;
     bool stylusInProx = false;
     bool stylusDown = false;
+    bool swallowPointerUntilUp = false;
+    bool swallowStylusUntilUp = false;
+    uint32_t pointerButtonsDownMask = 0;
     float pointerX = 0.f;
     float pointerY = 0.f;
 
@@ -293,7 +338,43 @@ struct WaylandCompositor::WaylandState {
                         pointerY - static_cast<float>(cursorHotspotY));
         }
 
+        bool anyOverlay = false;
+        for (auto *s : surfaces) {
+            if (!s->mapped || s->texW <= 0 || s->texH <= 0) continue;
+            if (s->role == WlSurfaceState::Role::Popup ||
+                (s->role == WlSurfaceState::Role::Toplevel && s->isDialog)) {
+                anyOverlay = true;
+                break;
+            }
+        }
+        owner->setHasOverlaySurface(anyOverlay);
+
         owner->pushRenderSnapshot(std::move(layers), !surfaces.empty());
+    }
+
+    void updateDialogMove(float gx, float gy) {
+        if (!movingSurface) return;
+        int32_t lw = movingSurface->logicalWidth();
+        int32_t newX = static_cast<int32_t>(std::round(gx + moveOffsetX));
+        int32_t newY = static_cast<int32_t>(std::round(gy + moveOffsetY));
+        // Keep the visible window titlebar reachable on screen
+        int32_t minX = 64 - lw - movingSurface->geomX;
+        int32_t maxX = logicalW - 64 - movingSurface->geomX;
+        int32_t minY = -movingSurface->geomY;
+        int32_t maxY = std::max(minY, logicalH - 48 - movingSurface->geomY);
+        movingSurface->x = std::clamp(newX, minX, std::max(minX, maxX));
+        movingSurface->y = std::clamp(newY, minY, maxY);
+        requestRenderSnapshot();
+    }
+
+    void raiseDialog(WlSurfaceState *s) {
+        if (!s || s->role != WlSurfaceState::Role::Toplevel || !s->isDialog) return;
+        auto it = std::find(surfaces.begin(), surfaces.end(), s);
+        if (it != surfaces.end() && it + 1 != surfaces.end()) {
+            surfaces.erase(it);
+            surfaces.push_back(s);
+            requestRenderSnapshot();
+        }
     }
 
     WlSurfaceState *hitTest(float gx, float gy, float &localX, float &localY) {
@@ -311,8 +392,11 @@ struct WaylandCompositor::WaylandState {
                 float lw = static_cast<float>(s->texW) / static_cast<float>(std::max(1, s->bufferScale));
                 float lh = static_cast<float>(s->texH) / static_cast<float>(std::max(1, s->bufferScale));
                 if (gx >= ax && gx <= ax + lw && gy >= ay && gy <= ay + lh) {
-                    localX = gx - ax;
-                    localY = gy - ay;
+                    float cx = gx - ax;
+                    float cy = gy - ay;
+                    if (!s->acceptsInputAt(cx, cy)) continue;
+                    localX = cx;
+                    localY = cy;
                     return s;
                 }
             }
@@ -326,8 +410,8 @@ struct WaylandCompositor::WaylandState {
         return testRole(WlSurfaceState::Role::None, false, false);
     }
 
-    void dismissPopupsIfOutside(WlSurfaceState *hit) {
-        if (hit && hit->role == WlSurfaceState::Role::Popup) return;
+    bool dismissPopupsIfOutside(WlSurfaceState *hit) {
+        if (hit && hit->role == WlSurfaceState::Role::Popup) return false;
         std::vector<WlSurfaceState *> toDismiss;
         for (auto *s : surfaces) {
             if (s->role == WlSurfaceState::Role::Popup && s->xdgPopupRes && s->hasPopupGrab) {
@@ -338,6 +422,7 @@ struct WaylandCompositor::WaylandState {
             xdg_popup_send_popup_done(p->xdgPopupRes);
             p->hasPopupGrab = false;
         }
+        return !toDismiss.empty();
     }
 
     void setKeyboardFocus(WlSurfaceState *target) {
@@ -491,10 +576,14 @@ struct WaylandCompositor::WaylandState {
     }
 
     void removeSurface(WlSurfaceState *s) {
-        if (pointerFocus == s) pointerFocus = nullptr;
+        if (pointerFocus == s) {
+            pointerFocus = nullptr;
+            pointerButtonsDownMask = 0;
+        }
         if (keyboardFocus == s) keyboardFocus = nullptr;
         if (stylusFocus == s) stylusFocus = nullptr;
         if (cursorSurface == s) cursorSurface = nullptr;
+        if (movingSurface == s) movingSurface = nullptr;
         for (auto *other : surfaces) {
             if (other->parent == s) other->parent = nullptr;
         }
@@ -545,12 +634,27 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::PointerMotion: {
                 pointerX = ev.x;
                 pointerY = ev.y;
+                if (movingSurface) {
+                    updateDialogMove(ev.x, ev.y);
+                    break;
+                }
+                if (swallowPointerUntilUp) {
+                    break;
+                }
                 bool wantCursor = ev.flag; // true for hardware mouse hover, false for finger touch
                 bool cursorChanged = (cursorVisible != wantCursor);
                 cursorVisible = wantCursor;
                 float lx = 0.f, ly = 0.f;
-                auto *hit = hitTest(ev.x, ev.y, lx, ly);
-                setPointerFocus(hit, lx, ly);
+                // Standard Wayland implicit pointer grab while any pointer button is held down
+                if (pointerButtonsDownMask != 0 && pointerFocus) {
+                    float ax = 0.f, ay = 0.f;
+                    pointerFocus->absolutePos(ax, ay);
+                    lx = ev.x - ax;
+                    ly = ev.y - ay;
+                } else {
+                    auto *hit = hitTest(ev.x, ev.y, lx, ly);
+                    setPointerFocus(hit, lx, ly);
+                }
                 if (pointerFocus) {
                     for (auto *p : pointers) {
                         if (wl_resource_get_client(p) == pointerFocus->client) {
@@ -566,13 +670,31 @@ struct WaylandCompositor::WaylandState {
                 break;
             }
             case InputEvent::Type::PointerButton: {
-                float lx = 0.f, ly = 0.f;
-                auto *hit = hitTest(pointerX, pointerY, lx, ly);
-                if (ev.flag) {
-                    dismissPopupsIfOutside(hit);
-                    if (hit) setKeyboardFocus(hit);
+                const uint32_t btnBit = 1u << (ev.buttonOrKey & 31u);
+                if (!ev.flag) {
+                    pointerButtonsDownMask &= ~btnBit;
+                    if (movingSurface && pointerButtonsDownMask == 0) {
+                        movingSurface = nullptr;
+                    }
+                    if (swallowPointerUntilUp) {
+                        if (pointerButtonsDownMask == 0) swallowPointerUntilUp = false;
+                        break;
+                    }
+                } else {
+                    float lx = 0.f, ly = 0.f;
+                    auto *hit = hitTest(pointerX, pointerY, lx, ly);
+                    if (dismissPopupsIfOutside(hit)) {
+                        // Consume the tap that dismissed a grabbing popup so it never paints a dot
+                        swallowPointerUntilUp = true;
+                        break;
+                    }
+                    pointerButtonsDownMask |= btnBit;
+                    if (hit) {
+                        raiseDialog(hit);
+                        setKeyboardFocus(hit);
+                    }
+                    setPointerFocus(hit, lx, ly);
                 }
-                setPointerFocus(hit, lx, ly);
                 if (pointerFocus) {
                     uint32_t serial = nextSerial();
                     for (auto *p : pointers) {
@@ -583,6 +705,11 @@ struct WaylandCompositor::WaylandState {
                                 wl_pointer_send_frame(p);
                         }
                     }
+                }
+                if (!ev.flag && pointerButtonsDownMask == 0) {
+                    float lx = 0.f, ly = 0.f;
+                    auto *hit = hitTest(pointerX, pointerY, lx, ly);
+                    setPointerFocus(hit, lx, ly);
                 }
                 break;
             }
@@ -645,6 +772,13 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::StylusMotion: {
                 pointerX = ev.x;
                 pointerY = ev.y;
+                if (movingSurface) {
+                    updateDialogMove(ev.x, ev.y);
+                    break;
+                }
+                if (swallowStylusUntilUp) {
+                    break;
+                }
                 cursorVisible = true;
                 float lx = 0.f, ly = 0.f;
                 auto *hit = stylusDown && stylusFocus ? stylusFocus : hitTest(ev.x, ev.y, lx, ly);
@@ -705,8 +839,15 @@ struct WaylandCompositor::WaylandState {
                 pointerY = ev.y;
                 float lx = 0.f, ly = 0.f;
                 auto *hit = hitTest(ev.x, ev.y, lx, ly);
-                dismissPopupsIfOutside(hit);
-                if (hit) setKeyboardFocus(hit);
+                if (dismissPopupsIfOutside(hit)) {
+                    // Consume the tap that dismissed a grabbing popup so stylus never leaves an accidental dot
+                    swallowStylusUntilUp = true;
+                    break;
+                }
+                if (hit) {
+                    raiseDialog(hit);
+                    setKeyboardFocus(hit);
+                }
                 if (hit && hit != stylusFocus) {
                     if (stylusFocus) {
                         for (auto &ts : tabletSeats) {
@@ -748,6 +889,13 @@ struct WaylandCompositor::WaylandState {
             }
             case InputEvent::Type::StylusUp: {
                 stylusDown = false;
+                if (movingSurface) {
+                    movingSurface = nullptr;
+                }
+                if (swallowStylusUntilUp) {
+                    swallowStylusUntilUp = false;
+                    break;
+                }
                 if (stylusFocus) {
                     for (auto &ts : tabletSeats) {
                         if (ts.client == stylusFocus->client) {
@@ -764,6 +912,8 @@ struct WaylandCompositor::WaylandState {
             case InputEvent::Type::StylusProximityOut: {
                 stylusInProx = false;
                 stylusDown = false;
+                swallowStylusUntilUp = false;
+                if (movingSurface) movingSurface = nullptr;
                 bool hadCursor = cursorVisible;
                 cursorVisible = false;
                 if (stylusFocus) {
@@ -800,7 +950,20 @@ struct WaylandCompositor::WaylandState {
             }
             case InputEvent::Type::Key: {
                 uint32_t evdev = androidKeyCodeToEvdev(static_cast<int>(ev.buttonOrKey));
-                sendKeyEvdev(evdev, ev.flag, ev.timeMs);
+                bool needSynthShift = false;
+                if (evdev == 0 && ev.unicodeChar >= 32 && ev.unicodeChar < 127) {
+                    asciiToEvdev(static_cast<char>(ev.unicodeChar), evdev, needSynthShift);
+                }
+                if (evdev != 0) {
+                    if (needSynthShift && ev.flag && !(modsDepressed & kModShift)) {
+                        sendKeyEvdev(42, true, ev.timeMs);
+                        sendKeyEvdev(evdev, true, ev.timeMs);
+                        sendKeyEvdev(evdev, false, ev.timeMs);
+                        sendKeyEvdev(42, false, ev.timeMs);
+                    } else if (!(needSynthShift && !ev.flag)) {
+                        sendKeyEvdev(evdev, ev.flag, ev.timeMs);
+                    }
+                }
                 break;
             }
             case InputEvent::Type::CommitText: {
@@ -808,10 +971,11 @@ struct WaylandCompositor::WaylandState {
                     uint32_t code = 0;
                     bool shift = false;
                     if (asciiToEvdev(c, code, shift)) {
-                        if (shift) sendKeyEvdev(42, true, ev.timeMs);
+                        bool synthShift = shift && !(modsDepressed & kModShift);
+                        if (synthShift) sendKeyEvdev(42, true, ev.timeMs);
                         sendKeyEvdev(code, true, ev.timeMs);
                         sendKeyEvdev(code, false, ev.timeMs);
-                        if (shift) sendKeyEvdev(42, false, ev.timeMs);
+                        if (synthShift) sendKeyEvdev(42, false, ev.timeMs);
                     }
                 }
                 break;
@@ -820,14 +984,17 @@ struct WaylandCompositor::WaylandState {
                 uint32_t code = 0;
                 bool dummyShift = false;
                 if (asciiToEvdev(static_cast<char>(ev.buttonOrKey), code, dummyShift)) {
-                    if (ev.flag)  sendKeyEvdev(29, true, ev.timeMs); // Ctrl
-                    if (ev.flag2) sendKeyEvdev(42, true, ev.timeMs); // Shift
-                    if (ev.flag3) sendKeyEvdev(56, true, ev.timeMs); // Alt
+                    bool addCtrl  = ev.flag  && !(modsDepressed & kModCtrl);
+                    bool addShift = ev.flag2 && !(modsDepressed & kModShift);
+                    bool addAlt   = ev.flag3 && !(modsDepressed & kModAlt);
+                    if (addCtrl)  sendKeyEvdev(29, true, ev.timeMs);
+                    if (addShift) sendKeyEvdev(42, true, ev.timeMs);
+                    if (addAlt)   sendKeyEvdev(56, true, ev.timeMs);
                     sendKeyEvdev(code, true, ev.timeMs);
                     sendKeyEvdev(code, false, ev.timeMs);
-                    if (ev.flag3) sendKeyEvdev(56, false, ev.timeMs);
-                    if (ev.flag2) sendKeyEvdev(42, false, ev.timeMs);
-                    if (ev.flag)  sendKeyEvdev(29, false, ev.timeMs);
+                    if (addAlt)   sendKeyEvdev(56, false, ev.timeMs);
+                    if (addShift) sendKeyEvdev(42, false, ev.timeMs);
+                    if (addCtrl)  sendKeyEvdev(29, false, ev.timeMs);
                 }
                 break;
             }
@@ -892,7 +1059,20 @@ void surface_frame(wl_client *client, wl_resource *res, uint32_t cbId) {
     }
 }
 void surface_set_opaque_region(wl_client *, wl_resource *, wl_resource *) {}
-void surface_set_input_region(wl_client *, wl_resource *, wl_resource *) {}
+void surface_set_input_region(wl_client *, wl_resource *res, wl_resource *regRes) {
+    auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
+    if (!s) return;
+    s->pendingInputRegionSet = true;
+    if (regRes == nullptr) {
+        // Wayland spec: NULL region resets input region to infinite (whole surface)
+        s->pendingHasInputRegion = false;
+        s->pendingInputRegionOps.clear();
+    } else {
+        auto *r = static_cast<WlRegionState *>(wl_resource_get_user_data(regRes));
+        s->pendingHasInputRegion = true;
+        s->pendingInputRegionOps = r ? r->ops : std::vector<RegionOp>{};
+    }
+}
 
 void surface_commit_impl(wl_client *, wl_resource *res) {
     auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
@@ -900,6 +1080,11 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
     if (!s || !ws) return;
 
     s->bufferScale = std::max(1, s->pendingScale);
+    if (s->pendingInputRegionSet) {
+        s->hasInputRegion = s->pendingHasInputRegion;
+        s->inputRegionOps = s->pendingInputRegionOps;
+        s->pendingInputRegionSet = false;
+    }
     for (auto *cb : s->pendingFrameCallbacks) s->activeFrameCallbacks.push_back(cb);
     s->pendingFrameCallbacks.clear();
 
@@ -988,7 +1173,7 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
             }
             wl_shm_buffer_end_access(shm);
 
-            // Center floating dialogs and clamp oversized dialogs (e.g. Save/Export) to tablet viewport
+            // Center floating dialogs (accounting for CSD shadow geomX/geomY) and clamp oversized dialogs
             if (s->role == WlSurfaceState::Role::Toplevel && s->isDialog) {
                 int lw = s->logicalWidth();
                 int lh = s->logicalHeight();
@@ -1005,8 +1190,10 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
                     wl_array_release(&states);
                     xdg_surface_send_configure(s->xdgSurfaceRes, ws->nextSerial());
                 }
-                s->x = std::max(0, (ws->logicalW - lw) / 2);
-                s->y = std::max(0, (ws->logicalH - lh) / 2);
+                if (!s->userMoved) {
+                    s->x = (ws->logicalW - lw) / 2 - s->geomX;
+                    s->y = (ws->logicalH - lh) / 2 - s->geomY;
+                }
             }
 
             if (!s->mapped && s->role != WlSurfaceState::Role::Cursor) {
@@ -1024,6 +1211,8 @@ void surface_commit_impl(wl_client *, wl_resource *res) {
             if (s->role != WlSurfaceState::Role::Cursor || ws->cursorVisible) {
                 ws->requestRenderSnapshot();
             }
+        } else {
+            s->pendingBuffer = nullptr;
         }
     } else if (!s->activeFrameCallbacks.empty()) {
         ws->flushFrameCallbacks();
@@ -1059,9 +1248,18 @@ void surface_resource_destroy(wl_resource *res) {
 
 // wl_region
 void region_destroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-void region_add(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-void region_subtract(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
+void region_add(wl_client *, wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
+    auto *r = static_cast<WlRegionState *>(wl_resource_get_user_data(res));
+    if (r && w > 0 && h > 0) r->ops.push_back({true, x, y, w, h});
+}
+void region_subtract(wl_client *, wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
+    auto *r = static_cast<WlRegionState *>(wl_resource_get_user_data(res));
+    if (r && w > 0 && h > 0) r->ops.push_back({false, x, y, w, h});
+}
 const struct wl_region_interface kRegionIface = { region_destroy, region_add, region_subtract };
+void region_destroy_cb(wl_resource *res) {
+    delete static_cast<WlRegionState *>(wl_resource_get_user_data(res));
+}
 
 // wl_compositor
 void compositor_create_surface(wl_client *client, wl_resource *res, uint32_t id) {
@@ -1072,10 +1270,16 @@ void compositor_create_surface(wl_client *client, wl_resource *res, uint32_t id)
     s->resource = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(res), id);
     wl_resource_set_implementation(s->resource, &kSurfaceIface, s, surface_resource_destroy);
     ws->surfaces.push_back(s);
+    // Inform GTK 3 immediately which wl_output this surface is on so HiDPI scale & 90Hz clock engage
+    for (auto *out : ws->outputs) {
+        if (wl_resource_get_client(out) == client) {
+            wl_surface_send_enter(s->resource, out);
+        }
+    }
 }
 void compositor_create_region(wl_client *client, wl_resource *res, uint32_t id) {
     wl_resource *reg = wl_resource_create(client, &wl_region_interface, wl_resource_get_version(res), id);
-    wl_resource_set_implementation(reg, &kRegionIface, nullptr, nullptr);
+    wl_resource_set_implementation(reg, &kRegionIface, new WlRegionState(), region_destroy_cb);
 }
 const struct wl_compositor_interface kCompositorIface = { compositor_create_surface, compositor_create_region };
 void bind_compositor(wl_client *client, void *data, uint32_t ver, uint32_t id) {
@@ -1134,6 +1338,12 @@ void bind_output(wl_client *client, void *data, uint32_t ver, uint32_t id) {
                         ws->owner->refreshRateMhz());
     if (v >= WL_OUTPUT_SCALE_SINCE_VERSION) wl_output_send_scale(res, ws->outputScale);
     if (v >= WL_OUTPUT_DONE_SINCE_VERSION) wl_output_send_done(res);
+    // Attach any surfaces this client created before binding wl_output
+    for (auto *s : ws->surfaces) {
+        if (s->client == client && s->resource) {
+            wl_surface_send_enter(s->resource, res);
+        }
+    }
 }
 
 // xdg_positioner
@@ -1186,7 +1396,18 @@ void toplevel_set_title(wl_client *, wl_resource *res, const char *title) {
 }
 void toplevel_set_app_id(wl_client *, wl_resource *, const char *) {}
 void toplevel_show_window_menu(wl_client *, wl_resource *, wl_resource *, uint32_t, int32_t, int32_t) {}
-void toplevel_move(wl_client *, wl_resource *, wl_resource *, uint32_t) {}
+void toplevel_move(wl_client *, wl_resource *res, wl_resource *, uint32_t) {
+    auto *s = static_cast<WlSurfaceState *>(wl_resource_get_user_data(res));
+    if (!s || !gActiveWs) return;
+    // Allow interactively dragging floating dialogs (Curves, Levels, Blur, G'MIC, etc.) off the canvas
+    if (s->role == WlSurfaceState::Role::Toplevel && s->isDialog) {
+        gActiveWs->raiseDialog(s);
+        gActiveWs->movingSurface = s;
+        s->userMoved = true;
+        gActiveWs->moveOffsetX = static_cast<float>(s->x) - gActiveWs->pointerX;
+        gActiveWs->moveOffsetY = static_cast<float>(s->y) - gActiveWs->pointerY;
+    }
+}
 void toplevel_resize(wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {}
 void toplevel_set_max_size(wl_client *, wl_resource *, int32_t, int32_t) {}
 void toplevel_set_min_size(wl_client *, wl_resource *, int32_t, int32_t) {}
@@ -1259,7 +1480,7 @@ void xdgsurf_get_popup(wl_client *client, wl_resource *res, uint32_t id,
     s->xdgPopupRes = pop;
     wl_resource_set_implementation(pop, &kPopupIface, s, popup_destroy_cb);
 
-    // Compute popup rect relative to parent, clamped inside screen
+    // Compute popup rect relative to parent's window geometry (geomX/geomY), clamped inside screen
     int32_t rx = pos->anchorX + pos->offsetX;
     int32_t ry = pos->anchorY + pos->offsetY;
     if (pos->anchor == XDG_POSITIONER_ANCHOR_RIGHT || pos->anchor == XDG_POSITIONER_ANCHOR_TOP_RIGHT ||
@@ -1279,22 +1500,30 @@ void xdgsurf_get_popup(wl_client *client, wl_resource *res, uint32_t id,
         ry -= pos->height;
     }
 
+    int32_t popW = pos->width;
+    int32_t popH = pos->height;
     if (gActiveWs && parentSurf) {
+        popW = std::min(popW, std::max(64, gActiveWs->logicalW - 8));
+        popH = std::min(popH, std::max(64, gActiveWs->logicalH - 8));
         float px = 0.f, py = 0.f;
         parentSurf->absolutePos(px, py);
-        int32_t absX = static_cast<int32_t>(px) + rx;
-        int32_t absY = static_cast<int32_t>(py) + ry;
-        if (absX + pos->width > gActiveWs->logicalW) absX = std::max(0, gActiveWs->logicalW - pos->width);
-        if (absY + pos->height > gActiveWs->logicalH) absY = std::max(0, gActiveWs->logicalH - pos->height);
+        const int32_t parentGeomAbsX = static_cast<int32_t>(std::round(px)) + parentSurf->geomX;
+        const int32_t parentGeomAbsY = static_cast<int32_t>(std::round(py)) + parentSurf->geomY;
+        int32_t absX = parentGeomAbsX + rx;
+        int32_t absY = parentGeomAbsY + ry;
+        if (absX + popW > gActiveWs->logicalW) absX = std::max(0, gActiveWs->logicalW - popW);
+        if (absY + popH > gActiveWs->logicalH) absY = std::max(0, gActiveWs->logicalH - popH);
         if (absX < 0) absX = 0;
         if (absY < 0) absY = 0;
-        rx = absX - static_cast<int32_t>(px);
-        ry = absY - static_cast<int32_t>(py);
+        rx = absX - parentGeomAbsX;
+        ry = absY - parentGeomAbsY;
     }
 
+    s->popupRelGeomX = rx;
+    s->popupRelGeomY = ry;
     s->x = rx;
     s->y = ry;
-    xdg_popup_send_configure(pop, rx, ry, pos->width, pos->height);
+    xdg_popup_send_configure(pop, rx, ry, popW, popH);
     xdg_surface_send_configure(res, gActiveWs ? gActiveWs->nextSerial() : 1);
     s->initialConfigureSent = true;
 }

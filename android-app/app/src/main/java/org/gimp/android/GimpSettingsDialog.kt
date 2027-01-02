@@ -176,42 +176,49 @@ object GimpSettingsDialog {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(4))
         }
-        btnRow.addView(Button(context).apply {
-            text = "Reset GIMP Workspace Layout"
-            isAllCaps = false
-            setOnClickListener {
-                onResetWorkspaceLayout()
-                Toast.makeText(
-                    context,
-                    "Default tablet layout restored. Quit and reopen GIMP to apply.",
-                    Toast.LENGTH_LONG
-                ).show()
+        fun addActionBtn(label: String, onClick: () -> Unit) {
+            val b = Button(context).apply {
+                text = label
+                isAllCaps = false
+                setOnClickListener { onClick() }
             }
-        })
-        btnRow.addView(Button(context).apply {
-            text = "Re-index GIMP Plug-ins on Next Launch"
-            isAllCaps = false
-            setOnClickListener {
-                onReindexPlugins()
-                Toast.makeText(
-                    context,
-                    "Plug-in cache cleared. Quit and reopen GIMP to re-scan plug-ins.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        })
-        btnRow.addView(Button(context).apply {
-            text = "Copy Diagnostic Logs"
-            isAllCaps = false
-            setOnClickListener {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(
-                    ClipData.newPlainText("GIMP Android Logs", GimpNativeBridge.nativeGetDiagnosticLogs())
-                )
-                Toast.makeText(context, "Diagnostic logs copied to clipboard", Toast.LENGTH_SHORT).show()
-            }
-        })
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+            btnRow.addView(b, lp)
+        }
+        addActionBtn("Reset GIMP Workspace Layout") {
+            onResetWorkspaceLayout()
+            Toast.makeText(
+                context,
+                "Default tablet layout restored. Quit and reopen GIMP to apply.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        addActionBtn("Re-index GIMP Plug-ins on Next Launch") {
+            onReindexPlugins()
+            Toast.makeText(
+                context,
+                "Plug-in cache cleared. Quit and reopen GIMP to re-scan plug-ins.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        addActionBtn("Copy Diagnostic Logs") {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(
+                ClipData.newPlainText("GIMP Android Logs", GimpNativeBridge.nativeGetDiagnosticLogs())
+            )
+            Toast.makeText(context, "Diagnostic logs copied to clipboard", Toast.LENGTH_SHORT).show()
+        }
         root.addView(btnRow)
+
+        root.addView(TextView(context).apply {
+            text = "GIMP Android ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 11f
+            setPadding(0, dp(10), 0, dp(2))
+        })
 
         val scroll = ScrollView(context).apply {
             addView(root)
